@@ -2,22 +2,26 @@
 //! Based on Clickwork.
 
 use crate::{
-    model,
+    log, model,
     run::{Front, Stroke, World},
 };
 use std::sync::{
     OnceLock,
-    atomic::{AtomicBool, AtomicU16, Ordering::Relaxed},
+    atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering::Relaxed},
     mpsc,
 };
+use std::time::Duration;
 use windows::Win32::{
     Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, RECT,
+        WPARAM,
     },
+    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect},
     Security::{
         GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
         TOKEN_QUERY, TokenIntegrityLevel,
     },
+    System::SystemInformation::{GetLocalTime, GetTickCount64},
     System::Threading::{
         CreateMutexW, GetCurrentThread, OpenProcess, OpenProcessToken,
         PROCESS_QUERY_LIMITED_INFORMATION, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
@@ -108,9 +112,14 @@ const SHELL: [&str; 9] = [
     "Windows.UI.Core.CoreWindow",
 ];
 
-fn judge(window: HWND) -> Front {
+fn process_of(window: HWND) -> u32 {
     let mut process = 0;
     unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
+    process
+}
+
+fn judge(window: HWND) -> Front {
+    let process = process_of(window);
     if process == 0 || process == std::process::id() {
         return Front::Nothing;
     }
@@ -181,18 +190,45 @@ type OnEvent = Box<dyn Fn(Event) + Send + Sync>;
 
 static ON_EVENT: OnceLock<OnEvent> = OnceLock::new();
 static KEY: AtomicU16 = AtomicU16::new(0);
-static CHOOSING: AtomicBool = AtomicBool::new(false);
+/// Until when a new key can be chosen, in milliseconds since Windows started.
+static CHOOSING: AtomicU64 = AtomicU64::new(0);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// The key that is down and that other programs didn't get, so they don't get its release either.
 static KEPT: AtomicU16 = AtomicU16::new(0);
+/// When it last went down or repeated.
+static KEPT_AT: AtomicU64 = AtomicU64::new(0);
+
+/// How long someone can take to choose a key.
+const CHOICE: u64 = 10_000;
+/// Longer than the longest delay before Windows repeats a held key.
+const REPEAT: u64 = 1100;
+/// Windows drops a hook that answered too slowly a few times, and doesn't say so. That can happen while the
+/// PC is very busy. So it is renewed this often, in milliseconds. `RegisterHotKey` is no way around it,
+/// because Windows keeps F12 for itself there.
+const RENEW: u32 = 10_000;
+
+fn milliseconds() -> u64 {
+    unsafe { GetTickCount64() }
+}
 
 pub fn set_key(key: u16) {
     KEY.store(key, Relaxed);
 }
 
-/// The next key is reported as `Chosen`, and no other program gets it.
+/// The next key is reported as `Chosen`, and no other program gets it. This ends by itself after a while,
+/// and when someone uses another window. The window can't see to that, because it doesn't draw while it is
+/// minimized.
 pub fn choose_key(on: bool) {
-    CHOOSING.store(on, Relaxed);
+    CHOOSING.store(if on { milliseconds() + CHOICE } else { 0 }, Relaxed);
+}
+
+pub fn is_choosing() -> bool {
+    milliseconds() < CHOOSING.load(Relaxed)
+}
+
+/// How long until `is_choosing` ends by itself.
+pub fn choosing_left() -> Duration {
+    Duration::from_millis(CHOOSING.load(Relaxed).saturating_sub(milliseconds()))
 }
 
 /// During a run the key also counts together with Ctrl, Alt, Shift or the Windows key, so that it
@@ -208,11 +244,31 @@ pub fn listen(on_event: impl Fn(Event) + Send + Sync + 'static) -> Result<()> {
     let (sender, ready) = mpsc::channel();
     std::thread::spawn(move || unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), None, 0);
-        let works = hook.is_ok();
-        let _ = sender.send(hook.map(|_| ()));
+        let hook = || SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), None, 0);
+        let mut current = match hook() {
+            Ok(hook) => hook,
+            Err(error) => {
+                let _ = sender.send(Err(error));
+                return;
+            }
+        };
+        let _ = sender.send(Ok(()));
+        SetTimer(None, 0, RENEW, None);
         let mut message = MSG::default();
-        while works && GetMessageW(&mut message, None, 0, 0).0 > 0 {}
+        while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            if message.message == WM_TIMER {
+                match hook() {
+                    Ok(new) => {
+                        // Fails if Windows had dropped it.
+                        let _ = UnhookWindowsHookEx(current);
+                        current = new;
+                    }
+                    Err(error) => {
+                        log::write(&format!("The start and stop key may not work: {error}"))
+                    }
+                }
+            }
+        }
     });
     ready.recv().unwrap_or_else(|_| Err(windows::Win32::Foundation::E_FAIL.into()))
 }
@@ -221,7 +277,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     if code == HC_ACTION as i32 {
         let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-        let (keep, event) = answer(info.vkCode as u16, down);
+        let (keep, event) = answer(info.vkCode as u16, down, own_window_in_front());
         if let (Some(event), Some(on_event)) = (event, ON_EVENT.get()) {
             on_event(event);
         }
@@ -232,14 +288,24 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-/// Whether to keep a key from other programs, and what it means to us.
-fn answer(key: u16, down: bool) -> (bool, Option<Event>) {
+fn own_window_in_front() -> bool {
+    process_of(unsafe { GetForegroundWindow() }) == std::process::id()
+}
+
+/// Whether to keep a key from other programs, and what it means to us. `own` is whether our window is in
+/// front.
+fn answer(key: u16, down: bool, own: bool) -> (bool, Option<Event>) {
     if !down {
         return (KEPT.compare_exchange(key, 0, Relaxed, Relaxed).is_ok(), None);
     }
-    // A key that is held repeats itself, which is still one press.
-    if KEPT.load(Relaxed) == key {
+    // A key that is held repeats itself, which is still one press. After a while without that, its release
+    // was missed, as happens on the lock screen.
+    let now = milliseconds();
+    if KEPT.load(Relaxed) == key && now - KEPT_AT.swap(now, Relaxed) < REPEAT {
         return (true, None);
+    }
+    if !own {
+        choose_key(false);
     }
     let modifier = [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
         .into_iter()
@@ -249,12 +315,12 @@ fn answer(key: u16, down: bool) -> (bool, Option<Event>) {
     if modifier || key == VK_PACKET.0 {
         return (false, None);
     }
-    let event = if CHOOSING.load(Relaxed) {
+    let event = if is_choosing() {
         if model::can_start(key) {
-            CHOOSING.store(false, Relaxed);
+            choose_key(false);
             Event::Chosen(key)
         } else if key == VK_ESCAPE.0 {
-            CHOOSING.store(false, Relaxed);
+            choose_key(false);
             Event::Canceled
         } else {
             Event::Refused
@@ -265,6 +331,7 @@ fn answer(key: u16, down: bool) -> (bool, Option<Event>) {
         return (false, None);
     };
     KEPT.store(key, Relaxed);
+    KEPT_AT.store(now, Relaxed);
     (true, Some(event))
 }
 
@@ -297,9 +364,11 @@ pub fn hear_own_window() {
         hwndTarget: HWND::default(),
     };
     let (mouse, keyboard) = (remove(2), remove(6));
+    let size = size_of::<RAWINPUTDEVICE>() as u32;
     // Without this the Start button still works.
-    let _ =
-        unsafe { RegisterRawInputDevices(&[mouse, keyboard], size_of::<RAWINPUTDEVICE>() as u32) };
+    if let Err(error) = unsafe { RegisterRawInputDevices(&[mouse, keyboard], size) } {
+        log::write(&format!("Keys in our own window may be missed: {error}"));
+    }
 }
 
 // The program itself
@@ -321,6 +390,24 @@ pub fn is_first(title: &str) -> bool {
         }
         false
     }
+}
+
+/// The part of the screen that the taskbar leaves free, of the screen with most of this area. Both are
+/// left, top, right and bottom, in pixels.
+pub fn free_area([left, top, right, bottom]: [i32; 4]) -> Option<[i32; 4]> {
+    let area = RECT { left, top, right, bottom };
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let screen = unsafe { MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST) };
+    unsafe { GetMonitorInfoW(screen, &mut info) }.ok().ok()?;
+    let free = info.rcWork;
+    Some([free.left, free.top, free.right, free.bottom])
+}
+
+/// The date and time here, such as 2026-12-31 23:59:59.
+pub fn local_time() -> String {
+    let t = unsafe { GetLocalTime() };
+    let (date, time) = ((t.wYear, t.wMonth, t.wDay), (t.wHour, t.wMinute, t.wSecond));
+    format!("{}-{:02}-{:02} {:02}:{:02}:{:02}", date.0, date.1, date.2, time.0, time.1, time.2)
 }
 
 /// Shows an error without a window of our own, and waits until it is closed.
@@ -358,25 +445,38 @@ mod tests {
         const A: u16 = 0x41;
         set_key(F8);
         set_running(true); // so that a key that someone holds now doesn't matter
-        assert_eq!(answer(A, true), (false, None));
-        assert_eq!(answer(A, false), (false, None));
-        assert_eq!(answer(F8, true), (true, Some(Event::Pressed)));
-        assert_eq!(answer(F8, true), (true, None), "it repeats");
-        assert_eq!(answer(F8, false), (true, None));
-        assert_eq!(answer(F8, true), (true, Some(Event::Pressed)));
-        assert_eq!(answer(F8, false), (true, None));
+        assert_eq!(answer(A, true, true), (false, None));
+        assert_eq!(answer(A, false, true), (false, None));
+        assert_eq!(answer(F8, true, true), (true, Some(Event::Pressed)));
+        assert_eq!(answer(F8, true, true), (true, None), "it repeats");
+        assert_eq!(answer(F8, false, true), (true, None));
+        assert_eq!(answer(F8, true, true), (true, Some(Event::Pressed)));
+        assert_eq!(answer(F8, false, true), (true, None));
 
         choose_key(true);
-        assert_eq!(answer(VK_LSHIFT.0, true), (false, None));
-        assert_eq!(answer(A, true), (true, Some(Event::Refused)));
-        assert_eq!(answer(A, false), (true, None));
-        assert_eq!(answer(F9, true), (true, Some(Event::Chosen(F9))));
-        assert_eq!(answer(F9, false), (true, None));
-        assert_eq!(answer(F9, true), (false, None), "it is not set yet");
+        assert_eq!(answer(VK_LSHIFT.0, true, true), (false, None));
+        assert_eq!(answer(A, true, true), (true, Some(Event::Refused)));
+        assert_eq!(answer(A, false, true), (true, None));
+        assert_eq!(answer(F9, true, true), (true, Some(Event::Chosen(F9))));
+        assert_eq!(answer(F9, false, true), (true, None));
+        assert_eq!(answer(F9, true, true), (false, None), "it is not set yet");
         choose_key(true);
-        assert_eq!(answer(VK_ESCAPE.0, true), (true, Some(Event::Canceled)));
-        assert_eq!(answer(VK_ESCAPE.0, false), (true, None));
-        assert_eq!(answer(VK_ESCAPE.0, true), (false, None));
+        assert_eq!(answer(VK_ESCAPE.0, true, true), (true, Some(Event::Canceled)));
+        assert_eq!(answer(VK_ESCAPE.0, false, true), (true, None));
+        assert_eq!(answer(VK_ESCAPE.0, true, true), (false, None));
+
+        // Another window is in front, so the keys are for that one.
+        choose_key(true);
+        assert_eq!(answer(A, true, false), (false, None));
+        assert!(!is_choosing());
+        CHOOSING.store(milliseconds() - 1, Relaxed);
+        assert_eq!(answer(A, true, true), (false, None), "it took too long");
+
+        // The release was missed, and then the key is pressed again.
+        assert_eq!(answer(F8, true, true), (true, Some(Event::Pressed)));
+        KEPT_AT.store(milliseconds() - REPEAT, Relaxed);
+        assert_eq!(answer(F8, true, true), (true, Some(Event::Pressed)));
+        assert_eq!(answer(F8, false, true), (true, None));
         set_running(false);
     }
 }

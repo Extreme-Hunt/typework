@@ -13,6 +13,8 @@ Plan: [Typework](plans/2026-12-27-typework.md), approved 2026-12-27 with a key a
 
 ## Review
 
-Built on 2026-12-27. 32 automated tests, and 16 checks with real windows, keys and clicks (`tests/real/test.py`). Those
-found that letters were lost just after a click back to the window, which is fixed. Not tried with real use: a window
-that runs as administrator, and dragging a text (only in an automated test).
+Built on 2026-12-27 and reviewed against `D:\projects\code-concerns`; all 12 findings are fixed. 37 automated tests, and 21
+checks with real windows, keys and clicks (`tests/real/test.py`).
+
+Not tried by hand: a window that runs as administrator, the lock screen, dragging a text with a real mouse, several screens
+and a screen reader.

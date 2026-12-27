@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use eframe::egui::{Ui, ViewportBuilder, ViewportCommand, vec2};
+use eframe::egui::{Context, Ui, ViewportBuilder, ViewportCommand, pos2, vec2};
 use std::{
     path::PathBuf,
     sync::mpsc::{self, Receiver},
@@ -8,6 +8,7 @@ use std::{
 };
 use typework::{
     controls::{Controls, Outcome},
+    log,
     model::Settings,
     run::End,
     store,
@@ -24,6 +25,8 @@ fn main() -> eframe::Result {
     if !windows::is_first(title) {
         return Ok(());
     }
+    log::start(&store::folder());
+    log::write(concat!("Typework ", env!("CARGO_PKG_VERSION"), " started"));
     let icon = include_bytes!("../assets/typework.png");
     let viewport = ViewportBuilder::default()
         .with_title(title)
@@ -41,6 +44,7 @@ fn main() -> eframe::Result {
         }),
     );
     if let Err(error) = &result {
+        log::write(&format!("The window doesn't work: {error}"));
         windows::alert(&format!(
             "Typework can't open its window: {error}\n\nIt needs a graphics driver with OpenGL 2.0 or newer, \
              which a virtual machine or a remote connection may not have."
@@ -52,9 +56,11 @@ fn main() -> eframe::Result {
 struct App {
     folder: PathBuf,
     settings: Settings,
-    /// What is on disk, and what the next run uses.
+    /// What is on disk.
     saved: Settings,
+    /// What the next run uses, together with a text that isn't added yet.
     passed_on: Settings,
+    pending: Option<String>,
     /// When the settings last changed, if that isn't saved yet.
     changed: Option<Instant>,
     /// The file is there but can't be read, so it stays as it is.
@@ -63,18 +69,22 @@ struct App {
     events: Receiver<Event>,
     view: View,
     around: Around,
-    /// Room for the options, if they were open the last time.
-    first: Option<Act>,
+    /// A message that stays true, so it comes back after the others.
+    warning: Option<String>,
+    /// How much higher the window became for the options. `None` before the first frame.
+    grown: Option<f32>,
 }
 
 impl App {
-    fn new(ctx: &eframe::egui::Context) -> Self {
+    fn new(ctx: &Context) -> Self {
         let folder = store::folder();
         let mut around = Around::default();
         let mut keep_file = false;
+        let mut warning = None;
         let settings = match store::load(&folder) {
             Ok((settings, damaged)) => {
                 if damaged {
+                    log::write("The settings were damaged");
                     around.notice = Some(format!(
                         "Your saved texts could not be read, so the list is empty. The old file is still in {}",
                         folder.display()
@@ -84,7 +94,8 @@ impl App {
             }
             Err(error) => {
                 keep_file = true;
-                around.notice = Some(format!(
+                log::write(&format!("The settings can't be read: {error}"));
+                warning = Some(format!(
                     "Your saved texts can't be opened now, so nothing is saved until you restart Typework. {error}"
                 ));
                 Settings::default()
@@ -109,10 +120,16 @@ impl App {
             }
         });
         if let Err(error) = heard {
-            around.notice = Some(format!("The start and stop key doesn't work: {error}"));
+            log::write(&format!("The start and stop key doesn't work: {error}"));
+            warning.get_or_insert(format!("The start and stop key doesn't work: {error}"));
+        }
+        if warning.is_some() {
+            around.notice = warning.clone();
         }
         Self {
-            first: settings.more.then_some(Act::Grow(ui::OPTIONS)),
+            warning,
+            grown: None,
+            pending: None,
             folder,
             saved: settings.clone(),
             passed_on: settings.clone(),
@@ -133,9 +150,8 @@ impl App {
                 Event::Chosen(key) => {
                     self.settings.key = key;
                     windows::set_key(key);
-                    self.stop_choosing();
                 }
-                Event::Canceled => self.stop_choosing(),
+                Event::Canceled => {}
                 Event::Refused => {
                     let text = "You need that key for typing. Choose another one, such as F8.";
                     self.say(text.into());
@@ -144,6 +160,11 @@ impl App {
         }
         match self.controls.outcome() {
             None | Some(Outcome::Ended(End::Stopped, _)) => {}
+            Some(Outcome::Crashed) => {
+                self.say(
+                    "Something went wrong, so the typing stopped. Start again to go on.".into(),
+                );
+            }
             Some(Outcome::NoText) => self.say("Write a text first.".into()),
             Some(Outcome::Ended(End::Finished, 1)) => self.say("Finished: 1 text typed.".into()),
             Some(Outcome::Ended(End::Finished, sent)) => {
@@ -164,20 +185,50 @@ impl App {
         self.around.notice = Some(text);
     }
 
-    fn stop_choosing(&mut self) {
-        windows::choose_key(false);
-        self.around.choosing_key = false;
-        self.around.notice = None;
+    /// The last message has been read, or isn't true any more.
+    fn hush(&mut self) {
+        self.around.notice = self.warning.clone();
     }
 
-    fn save(&mut self) {
+    /// Returns what went wrong.
+    fn save(&mut self) -> Option<String> {
         self.changed = None;
         if self.keep_file || self.settings == self.saved {
-            return;
+            return None;
         }
         match store::save(&self.folder, &self.settings) {
-            Ok(()) => self.saved = self.settings.clone(),
-            Err(error) => self.say(format!("Your changes could not be saved: {error}")),
+            Ok(()) => {
+                self.saved = self.settings.clone();
+                None
+            }
+            Err(error) => {
+                log::write(&format!("Saving failed: {error}"));
+                Some(format!("Your changes could not be saved: {error}"))
+            }
+        }
+    }
+
+    /// Makes the window higher, or lower again, and keeps it above the taskbar.
+    fn grow(&mut self, ctx: &Context, more: f32) {
+        let (inner, outer, scale, maximized) = ctx.input(|input| {
+            let window = input.viewport();
+            let scale = input.pixels_per_point();
+            (input.content_rect().size(), window.outer_rect, scale, window.maximized)
+        });
+        self.grown = Some(0.0);
+        let Some(outer) = outer.filter(|_| maximized != Some(true)) else { return };
+        let pixels = [outer.left(), outer.top(), outer.right(), outer.bottom()];
+        let Some(free) = windows::free_area(pixels.map(|side| (side * scale) as i32)) else {
+            return;
+        };
+        let [_, top, _, bottom] = free.map(|side| side as f32 / scale);
+        let frame = outer.height() - inner.y;
+        let height = (inner.y + more).min(bottom - top - frame).max(ui::LEAST_SIZE[1]);
+        self.grown = Some(height - inner.y);
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(inner.x, height)));
+        let highest = (bottom - height - frame).max(top);
+        if outer.top() > highest {
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(outer.left(), highest)));
         }
     }
 }
@@ -188,52 +239,72 @@ impl eframe::App for App {
         self.receive();
         self.around.status = self.controls.status();
         if self.around.status.is_some() {
-            self.around.notice = None;
+            self.hush();
+            self.view.add_pending(&mut self.settings);
             self.view.forget_removed();
         }
         // Someone who goes elsewhere doesn't want their next key to be taken.
-        let leaves = self.around.status.is_some() || !ctx.input(|input| input.focused);
-        if self.around.choosing_key && leaves {
-            self.stop_choosing();
+        if self.around.status.is_some() || !ctx.input(|input| input.focused) {
+            windows::choose_key(false);
+        }
+        let choosing = windows::is_choosing();
+        if self.around.choosing_key && !choosing {
+            self.hush();
+        }
+        self.around.choosing_key = choosing;
+        if choosing {
+            ctx.request_repaint_after(windows::choosing_left());
+        }
+        if self.grown.is_none() {
+            self.grow(&ctx, if self.settings.more { ui::OPTIONS } else { 0.0 });
         }
         let act = self.view.show(ui, &mut self.settings, &self.around);
-        match act.or(self.first.take()) {
+        let pending = self.view.pending();
+        if self.settings != self.passed_on || pending != self.pending.as_deref() {
+            if self.settings != self.passed_on {
+                self.changed = Some(Instant::now());
+            }
+            self.passed_on = self.settings.clone();
+            self.pending = pending.map(String::from);
+            let mut next = self.settings.clone();
+            next.texts.extend(self.pending.clone());
+            self.controls.set(&next);
+            self.hush();
+        }
+        match act {
             Some(Act::Start) => self.controls.start(),
             Some(Act::Stop) => self.controls.stop(),
             Some(Act::ChooseKey) => {
                 windows::choose_key(true);
-                self.around.choosing_key = true;
+                ctx.request_repaint();
             }
-            Some(Act::KeepKey) => self.stop_choosing(),
-            Some(Act::Grow(more)) => {
-                let (size, screen, maximized) = ctx.input(|input| {
-                    let window = input.viewport();
-                    (input.content_rect().size(), window.monitor_size, window.maximized)
-                });
-                // Leaves room for the title bar and the taskbar.
-                let most = screen.map_or(f32::INFINITY, |screen| screen.y - 120.0);
-                if maximized != Some(true) {
-                    let height = (size.y + more).min(most.max(size.y)).max(ui::LEAST_SIZE[1]);
-                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(size.x, height)));
-                }
+            Some(Act::KeepKey) => {
+                windows::choose_key(false);
+                ctx.request_repaint();
+            }
+            Some(Act::Options(true)) => self.grow(&ctx, ui::OPTIONS),
+            Some(Act::Options(false)) => {
+                windows::choose_key(false);
+                self.grow(&ctx, -self.grown.unwrap_or_default());
             }
             None => {}
-        }
-        if self.settings != self.passed_on {
-            self.passed_on = self.settings.clone();
-            self.controls.set(&self.settings);
-            self.changed = Some(Instant::now());
         }
         if let Some(changed) = self.changed {
             match SAVE_AFTER.checked_sub(changed.elapsed()) {
                 Some(left) => ctx.request_repaint_after(left),
-                None => self.save(),
+                None => {
+                    if let Some(problem) = self.save() {
+                        self.say(problem);
+                    }
+                }
             }
         }
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.controls.close();
-        self.save();
+        if let Some(problem) = self.save() {
+            windows::alert(&problem);
+        }
     }
 }

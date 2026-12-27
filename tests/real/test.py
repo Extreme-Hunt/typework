@@ -8,7 +8,7 @@ from ctypes import wintypes as w
 
 u = ctypes.WinDLL("user32"); k = ctypes.WinDLL("kernel32")
 u.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-u.FindWindowW.restype = u.GetForegroundWindow.restype = w.HWND
+k.OpenProcess.restype = w.HANDLE; u.FindWindowW.restype = u.GetForegroundWindow.restype = w.HWND
 HERE = os.path.dirname(os.path.abspath(__file__)); DIR = tempfile.mkdtemp(prefix="typework-real-")
 F8, F12, RESULTS = 0x77, 0x7B, []
 
@@ -52,11 +52,11 @@ class Target:
 
 
 class App:
-    def __init__(self, **settings):
+    def __init__(self, move=True, **settings):
         with open(DIR + "/settings.json", "w", encoding="utf-8") as f: json.dump(settings, f)
         self.process = subprocess.Popen([os.path.abspath(sys.argv[1])], env={**os.environ, "TYPEWORK_DIR": DIR})
         self.window = find("Typework test"); time.sleep(.6)
-        u.SetWindowPos(self.window, w.HWND(-1), 1000, 20, 0, 0, 0x11)  # on top, same size
+        if move: u.SetWindowPos(self.window, w.HWND(-1), 1000, 20, 0, 0, 0x11)  # on top, same size
         time.sleep(.2)
     def saved(self): return json.load(open(DIR + "/settings.json", encoding="utf-8"))
     def close(self): u.PostMessageW(self.window, 0x10, 0, 0); return self.process.wait(10)
@@ -111,6 +111,32 @@ def main():
         if chosen:
             front(b.window); old = b.text(); key(F12); time.sleep(.5); check("the old key is free again", b.keys() == "F12 " and b.text() == old, b.keys())
             key(F8); check("the new key starts", until(lambda: b.text() == old + "hello\n"), b.text())
+        app.close()
+
+        app = App(texts=["hello"], every=1, countdown=1, stop_after=1, more=True)
+        front(app.window); u.SetWindowPos(app.window, w.HWND(-1), 1000, 20, 0, 0, 0x11)
+        c = w.POINT(0, 0); u.ClientToScreen(app.window, ctypes.byref(c)); old = b.text()
+        click(c.x + 360 * s, c.y + 565 * s); time.sleep(.3); u.ShowWindow(app.window, 6); time.sleep(.5)
+        front(b.window); click(rect(b.window).left + 200, rect(b.window).bottom - 40)
+        for x in "ABC": key(ord(x))
+        check("typing works after minimizing while choosing a key", until(lambda: b.text() == old + "abc"), b.text())
+        old = b.text(); front(a.window); key(F12); time.sleep(.75); front(b.window)  # the countdown is 1 s, and the click takes a moment
+        check("a window that is clicked at the last moment gets every letter", until(lambda: b.text() == old + "hello\n"), b.text())
+        # While the program stands still, Windows waits for its hook at every key, and drops it in the end.
+        handle = k.OpenProcess(0x1F0FFF, False, app.process.pid); n = ctypes.WinDLL("ntdll")
+        n.NtSuspendProcess(w.HANDLE(handle))
+        try:
+            for _ in range(14): key(0x7C)  # F13
+        finally: n.NtResumeProcess(w.HANDLE(handle))
+        time.sleep(10.5); old = b.text(); key(F12)
+        check("the key works after the program was stuck", until(lambda: b.text() == old + "hello\n"), b.text())
+        log = open(DIR + "/typework.log", encoding="utf-8").read()
+        check("the log has the runs and not the texts", "A run starts" in log and "Finished" in log and "hello" not in log, log)
+        app.close()
+
+        app = App(move=False, texts=["hello"], more=True)
+        r, free = rect(app.window), w.RECT(); u.SystemParametersInfoW(48, 0, ctypes.byref(free), 0)
+        check("the window is above the taskbar", r.top >= free.top and r.bottom <= free.bottom + 12, (r.top, r.bottom, free.bottom))
         app.close()
 
         app = App(texts=["abcdefghijklmnopqrstuvwxyz"], every=1, countdown=0, speed=10)

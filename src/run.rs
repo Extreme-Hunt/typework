@@ -1,14 +1,14 @@
 //! A run, from the countdown to the end. It decides what has to happen and doesn't touch Windows,
 //! so that tests can give it any time and any window.
 
-use crate::model::{Order, Settings};
+use crate::model::{Order, Settings, is_text};
 use std::time::{Duration, Instant};
 
-/// How long a window has to be in front, without a mouse button down, before a run takes it. Someone
-/// who clicks a window may still be clicking the right box in it.
+/// How long a window has to be left alone in front before a run takes it. Someone who clicks a window may
+/// still be clicking the right box in it.
 const SETTLE: Duration = Duration::from_millis(600);
-/// How long to wait after a pause. A window that comes to the front needs a moment before it gives the
-/// letters to the right box.
+/// The same before the first letter in the chosen window. A window that comes to the front needs a moment
+/// before it gives the letters to the right box.
 const RESUME: Duration = Duration::from_millis(300);
 /// How often to look whether something changed.
 const LOOK: Duration = Duration::from_millis(20);
@@ -84,19 +84,10 @@ pub struct Status {
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Countdown {
-        until: Instant,
-    },
-    /// The window in front, and since when.
-    Choosing {
-        last: Option<(isize, Instant)>,
-    },
-    Typing {
-        due: Instant,
-    },
-    Waiting {
-        until: Instant,
-    },
+    Countdown { until: Instant },
+    Choosing,
+    Typing { due: Instant },
+    Waiting { until: Instant },
 }
 
 pub struct Run {
@@ -105,6 +96,8 @@ pub struct Run {
     phase: Phase,
     shown: Shown,
     target: Option<isize>,
+    /// What is in front, and since when it is left alone there.
+    front: Option<(Front, Instant)>,
     text: usize,
     /// How many letters of this text are done.
     position: usize,
@@ -118,7 +111,7 @@ impl Run {
         let texts: Vec<Vec<char>> = settings
             .texts
             .iter()
-            .filter(|text| !text.trim().is_empty())
+            .filter(|text| is_text(text))
             .map(|text| text.chars().filter(|c| !c.is_control()).collect())
             .collect();
         if texts.is_empty() {
@@ -131,6 +124,7 @@ impl Run {
             phase: Phase::Countdown { until: now + Duration::from_secs(countdown) },
             shown: if countdown > 0 { Shown::Countdown(countdown) } else { Shown::Choose },
             target: None,
+            front: None,
             text: 0,
             position: 0,
             sent: 0,
@@ -162,6 +156,15 @@ impl Run {
         if self.target.is_some() && !world.target_exists {
             return Next::End(End::WindowClosed);
         }
+        let touched = world.modifier || world.mouse_button;
+        let since = match self.front {
+            // What was in front already when the run started is ready.
+            None if !touched => now.checked_sub(RESUME).unwrap_or(now),
+            Some((front, since)) if front == world.front && !touched => since,
+            _ => now,
+        };
+        self.front = Some((world.front, since));
+        let alone = now.duration_since(since);
         match self.phase {
             Phase::Countdown { until } => {
                 if let Some(left) = left(until, now) {
@@ -171,29 +174,18 @@ impl Run {
                 match world.front {
                     Front::Nothing => {
                         self.shown = Shown::Choose;
-                        self.phase = Phase::Choosing { last: None };
+                        self.phase = Phase::Choosing;
                         Next::Wait(LOOK)
                     }
-                    front => self.take(front, now, world),
+                    front => self.take(front, now, alone, world),
                 }
             }
-            Phase::Choosing { last } => {
+            Phase::Choosing if alone >= SETTLE => self.take(world.front, now, alone, world),
+            Phase::Choosing => {
                 self.shown = Shown::Choose;
-                let (Front::Window(window) | Front::Admin(window)) = world.front else {
-                    self.phase = Phase::Choosing { last: None };
-                    return Next::Wait(LOOK);
-                };
-                match last {
-                    Some((before, since)) if before == window && !world.mouse_button => {
-                        if now.duration_since(since) >= SETTLE {
-                            return self.take(world.front, now, world);
-                        }
-                    }
-                    _ => self.phase = Phase::Choosing { last: Some((window, now)) },
-                }
                 Next::Wait(LOOK)
             }
-            Phase::Typing { due } => self.typing(due, now, world),
+            Phase::Typing { due } => self.typing(due, now, alone, world),
             Phase::Waiting { until } => match left(until, now) {
                 Some(left) => {
                     self.shown = Shown::Waiting(seconds(left));
@@ -201,35 +193,35 @@ impl Run {
                 }
                 None => {
                     self.phase = Phase::Typing { due: now };
-                    self.typing(now, now, world)
+                    self.typing(now, now, alone, world)
                 }
             },
         }
     }
 
-    fn take(&mut self, front: Front, now: Instant, world: World) -> Next {
+    fn take(&mut self, front: Front, now: Instant, alone: Duration, world: World) -> Next {
         match front {
             Front::Window(window) => {
                 self.target = Some(window);
                 self.phase = Phase::Typing { due: now };
-                self.typing(now, now, world)
+                self.typing(now, now, alone, world)
             }
             Front::Admin(_) => Next::End(End::Admin),
             Front::Nothing => Next::Wait(LOOK),
         }
     }
 
-    fn typing(&mut self, due: Instant, now: Instant, world: World) -> Next {
+    fn typing(&mut self, due: Instant, now: Instant, alone: Duration, world: World) -> Next {
         let other_window = self.target.map(Front::Window) != Some(world.front);
         // A click may be on its way to another window, or to another place in this one.
-        if other_window || world.modifier || world.mouse_button {
+        if other_window || alone < RESUME {
             if other_window {
                 self.shown = Shown::OtherWindow;
             } else if world.modifier {
                 self.shown = Shown::Modifier;
             }
             // Goes on at the usual pace afterwards, without making up for this.
-            self.phase = Phase::Typing { due: now + RESUME };
+            self.phase = Phase::Typing { due: now };
             return Next::Wait(LOOK);
         }
         self.shown = Shown::Typing;
@@ -400,6 +392,10 @@ mod tests {
     fn without_a_countdown_the_window_in_front_is_used_at_once() {
         let mut test = Test::new(Settings { countdown: 0, ..settings(&["a"]) });
         assert_eq!(test.run.next(test.now, at(APP)), Next::Send(Stroke::Letter('a')));
+        for held in [World { modifier: true, ..at(APP) }, World { mouse_button: true, ..at(APP) }] {
+            let mut test = Test::new(Settings { countdown: 0, ..settings(&["a"]) });
+            assert_eq!(test.run.next(test.now, held), Next::Wait(LOOK));
+        }
     }
 
     #[test]
@@ -441,6 +437,21 @@ mod tests {
     }
 
     #[test]
+    fn a_window_that_was_just_clicked_gets_a_moment() {
+        // At the end of the countdown, and at the end of the wait between two texts.
+        let mut test = Test::new(Settings { enter: false, ..settings(&["a"]) });
+        for typed in ["a", "aa"] {
+            let before = test.typed.clone();
+            let wait = if before.is_empty() { 2.96 } else { 4.96 };
+            test.pass(secs(wait), at(Front::Nothing));
+            test.pass(secs(0.25), at(APP));
+            assert_eq!(test.typed, before, "too early");
+            test.pass(secs(0.1), at(APP));
+            assert_eq!(test.typed, typed);
+        }
+    }
+
+    #[test]
     fn a_refused_letter_is_tried_again() {
         let mut test = Test::new(Settings { countdown: 0, ..settings(&["ab"]) });
         for _ in 0..3 {
@@ -477,6 +488,6 @@ mod tests {
 
     #[test]
     fn needs_a_text() {
-        assert!(Run::new(&settings(&["", "  "]), 1, Instant::now()).is_none());
+        assert!(Run::new(&settings(&["", "  ", "\u{1}"]), 1, Instant::now()).is_none());
     }
 }

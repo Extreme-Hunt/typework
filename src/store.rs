@@ -9,7 +9,6 @@ use std::{
 };
 
 const FILE: &str = "settings.json";
-const DAMAGED: &str = "settings.damaged.json";
 
 /// `TYPEWORK_DIR` if set, for tests, or `%APPDATA%\Typework`.
 pub fn folder() -> PathBuf {
@@ -31,8 +30,14 @@ pub fn load(folder: &Path) -> io::Result<(Settings, bool)> {
     if let Ok(settings) = serde_json::from_slice::<Settings>(&bytes) {
         return Ok((settings.within_limits(), false));
     }
-    fs::rename(&path, folder.join(DAMAGED))?;
+    fs::rename(&path, free_name(folder))?;
     Ok((Settings::default(), true))
+}
+
+/// For a damaged file. Earlier ones stay, because they can have other texts in them.
+fn free_name(folder: &Path) -> PathBuf {
+    let name = |number: u32| folder.join(format!("settings.damaged-{number}.json"));
+    (1..).map(name).find(|path| !path.exists()).unwrap_or_else(|| name(0))
 }
 
 pub fn save(folder: &Path, settings: &Settings) -> io::Result<()> {
@@ -72,12 +77,17 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_file_is_kept() {
+    fn every_damaged_file_is_kept() {
         let folder = empty("damaged");
         fs::create_dir_all(&folder).unwrap();
-        fs::write(folder.join(FILE), "{\"texts\": [\"mine").unwrap();
-        assert_eq!(load(&folder).unwrap(), (Settings::default(), true));
-        assert_eq!(fs::read_to_string(folder.join(DAMAGED)).unwrap(), "{\"texts\": [\"mine");
+        for damaged in ["{\"texts\": [\"mine", "{\"texts\": [\"other"] {
+            fs::write(folder.join(FILE), damaged).unwrap();
+            assert_eq!(load(&folder).unwrap(), (Settings::default(), true));
+        }
+        for (number, damaged) in [(1, "{\"texts\": [\"mine"), (2, "{\"texts\": [\"other")] {
+            let file = folder.join(format!("settings.damaged-{number}.json"));
+            assert_eq!(fs::read_to_string(file).unwrap(), damaged);
+        }
         assert_eq!(load(&folder).unwrap(), (Settings::default(), false));
         fs::remove_dir_all(folder).unwrap();
     }

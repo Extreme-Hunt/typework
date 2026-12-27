@@ -23,7 +23,7 @@ fn open(texts: &[&str]) -> Harness<'static, Test> {
     let texts = texts.iter().map(|&text| text.into()).collect();
     let test = Test { settings: Settings { texts, ..Settings::default() }, ..Test::default() };
     let mut ready = false;
-    let mut harness = Harness::new_ui_state(
+    let mut harness = Harness::builder().with_step_dt(0.03).build_ui_state(
         move |ui, test: &mut Test| {
             if ready {
                 test.acts.extend(test.view.show(ui, &mut test.settings, &test.around));
@@ -138,7 +138,7 @@ fn options_are_behind_a_button() {
     click(&mut harness, "Press Enter after each text");
     assert!(!harness.state().settings.enter);
     click(&mut harness, "More options");
-    assert!(matches!(harness.state().acts[..], [Act::Grow(more)] if more > 200.0));
+    assert_eq!(harness.state().acts, [Act::Options(true)]);
     harness.get_by_label("Countdown in seconds");
     click(&mut harness, "Start and stop key: F12");
     assert_eq!(harness.state().acts.last(), Some(&Act::ChooseKey));
@@ -198,10 +198,50 @@ fn a_run_shows_only_itself_and_stop() {
         of: 1,
         sent: 0,
     });
-    harness.run_steps(3);
+    harness.run_steps(20);
     assert!(harness.query_by_label("Add").is_none());
     click(&mut harness, "Stop, F12");
     assert_eq!(harness.state().acts, [Act::Stop]);
+}
+
+#[test]
+fn a_double_click_on_start_does_not_stop() {
+    let mut harness = open(&["one"]);
+    let place = harness.get_by_label("Start, F12").rect().center();
+    let click = |harness: &mut Harness<Test>| {
+        harness.hover_at(place);
+        harness.drag_at(place);
+        harness.drop_at(place);
+        harness.step();
+    };
+    click(&mut harness);
+    let status = Status {
+        shown: Shown::Countdown(3),
+        done: String::new(),
+        rest: "one".into(),
+        number: 1,
+        of: 1,
+        sent: 0,
+    };
+    harness.state_mut().around.status = Some(status);
+    click(&mut harness);
+    assert_eq!(harness.state().acts, [Act::Start]);
+    harness.run_steps(60);
+    click(&mut harness);
+    assert_eq!(harness.state().acts, [Act::Start, Act::Stop]);
+}
+
+#[test]
+fn a_text_that_is_not_added_counts() {
+    let mut harness = open(&[]);
+    click(&mut harness, "New text");
+    write(&mut harness, "hello");
+    assert_eq!(harness.state().view.pending(), Some("hello"));
+    click(&mut harness, "Start, F12");
+    assert_eq!(harness.state().acts, [Act::Start]);
+    let test = harness.state_mut();
+    test.view.add_pending(&mut test.settings);
+    assert_eq!((texts(&harness), harness.state().view.pending()), (vec!["hello"], None));
 }
 
 #[test]

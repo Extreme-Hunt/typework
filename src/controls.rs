@@ -2,6 +2,7 @@
 //! that for the key, because it doesn't draw while it is minimized.
 
 use crate::{
+    log,
     model::Settings,
     run::{End, Next, Run, Status},
     windows::{self, Eyes},
@@ -20,6 +21,7 @@ use std::{
 pub enum Outcome {
     Ended(End, u32),
     NoText,
+    Crashed,
 }
 
 #[derive(Default)]
@@ -79,16 +81,15 @@ impl Controls {
         }
         let seed = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |time| time.as_nanos());
         if let Some(run) = Run::new(&inner.settings, seed as u64, Instant::now()) {
+            log::write("A run starts");
             inner.status = Some(run.status());
             inner.outcome = None;
             inner.stop = Arc::default();
             windows::set_running(true);
             let (stop, controls) = (inner.stop.clone(), self.clone());
             inner.thread = Some(std::thread::spawn(move || {
-                // Also when the run crashes, so that the window doesn't keep showing it.
-                let _over = Over(controls.clone());
-                let outcome = controls.work(run, &stop);
-                controls.lock().outcome = Some(outcome);
+                let mut over = Over(controls.clone(), Outcome::Crashed);
+                over.1 = controls.work(run, &stop);
             }));
         } else {
             inner.outcome = Some(Outcome::NoText);
@@ -136,12 +137,17 @@ impl Controls {
     }
 }
 
-struct Over(Controls);
+/// Tells how the run ended, also when it crashes, so that the window doesn't keep showing it.
+struct Over(Controls, Outcome);
 
 impl Drop for Over {
     fn drop(&mut self) {
         windows::set_running(false);
-        self.0.lock().status = None;
+        log::write(&format!("It is over: {:?}", self.1));
+        let mut inner = self.0.lock();
+        inner.status = None;
+        inner.outcome = Some(self.1);
+        drop(inner);
         (self.0.changed)();
     }
 }
@@ -149,6 +155,18 @@ impl Drop for Over {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_crash_is_told() {
+        let controls = Controls::new(Settings::default(), || {});
+        let over = Over(controls.clone(), Outcome::Crashed);
+        let crash = std::thread::spawn(move || {
+            let _over = over;
+            std::panic::resume_unwind(Box::new(()));
+        });
+        assert!(crash.join().is_err());
+        assert_eq!((controls.status(), controls.outcome()), (None, Some(Outcome::Crashed)));
+    }
 
     /// Never types: it stops during the countdown.
     #[test]

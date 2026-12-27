@@ -6,3 +6,9 @@
 - A window that comes to the front loses the first letters, because the text box in it doesn't have the focus yet. Wait a
   moment after a click or a change of window.
 - Give a test script the absolute path of the program. Windows doesn't start `target/release/...` from Python.
+- egui doesn't draw a minimized window, so nothing that protects the user may depend on drawing. A key that was being chosen
+  blocked the whole keyboard that way.
+- Windows refuses F12 in `RegisterHotKey`. Renew the keyboard hook every few seconds instead.
+- A window that grows has to stay above the taskbar. Check its place on the screen, not only its picture.
+- Two buttons in the same place both get a click of a double click.
+- Before stopping a test with real input, check whether it has begun. Its windows stay behind.

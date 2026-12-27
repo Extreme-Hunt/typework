@@ -3,7 +3,7 @@
 
 use crate::{
     fonts::Extra,
-    model::{self, Order, Settings},
+    model::{self, Order, Settings, is_text},
     run::{Shown, Status},
     windows::key_name,
 };
@@ -23,6 +23,8 @@ const MARGIN: f32 = 24.0;
 const ROW: f32 = 52.0;
 /// The list never gets lower than this: a row and a half, to show that there is more.
 const LEAST_LIST: f32 = 78.0;
+/// In seconds. The longest time between two clicks that Windows has as its usual one.
+const DOUBLE_CLICK: f64 = 0.5;
 /// Room for the ring of the keyboard focus.
 const RING: f32 = 4.0;
 
@@ -142,8 +144,8 @@ pub enum Act {
     /// Waits for the new start and stop key.
     ChooseKey,
     KeepKey,
-    /// "More options" was opened or closed, and the window needs this much more height.
-    Grow(f32),
+    /// "More options" was opened or closed.
+    Options(bool),
 }
 
 /// What is around the settings at this moment.
@@ -163,7 +165,9 @@ pub struct View {
     removed: Option<(usize, String)>,
     /// How high everything below the list is, measured in the last frame.
     below: f32,
-    options: f32,
+    /// When the run on the screen began or ended.
+    switched: Option<f64>,
+    was_running: bool,
     extra: Extra,
 }
 
@@ -181,15 +185,35 @@ impl View {
         let main = area.with_min_y(area.top() + 18.0).with_max_y(start.top() - 12.0);
         let key = key_name(settings.key);
         let colors = palette(ui);
+        let now = ui.input(|input| input.time);
+        if self.was_running != around.status.is_some() {
+            self.was_running = !self.was_running;
+            self.switched = Some(now);
+        }
+        // Start and Stop are in the same place, and the second click of a double click is not for the other.
+        let meant = self.switched.is_none_or(|switched| now - switched >= DOUBLE_CLICK);
         if let Some(status) = &around.status {
             running(ui, main, status);
             let stop = big_button(ui, start, "Stop", &key, colors.stop, colors.on_stop, true);
-            return stop.then_some(Act::Stop);
+            return (stop && meant).then_some(Act::Stop);
         }
         let act = self.edit(ui, main, settings, around);
-        let ready = settings.has_text();
+        let ready = settings.has_text() || self.pending().is_some();
         let clicked = big_button(ui, start, "Start", &key, colors.go, colors.on_go, ready);
-        if clicked { Some(Act::Start) } else { act }
+        if clicked && meant { Some(Act::Start) } else { act }
+    }
+
+    /// A text that someone wrote and didn't add yet. A run types it as well.
+    pub fn pending(&self) -> Option<&str> {
+        is_text(&self.new_text).then_some(self.new_text.as_str())
+    }
+
+    pub fn add_pending(&mut self, settings: &mut Settings) {
+        if self.pending().is_some() {
+            let text = std::mem::take(&mut self.new_text);
+            self.insert(settings, usize::MAX, text);
+            self.removed = None;
+        }
     }
 
     /// Someone starts over with what is in the list, so what was removed is gone.
@@ -270,10 +294,8 @@ impl View {
             let button = ui.add_sized([72.0, 50.0], button);
             ring(ui, &button);
             if enter || button.clicked() {
-                if !self.new_text.trim().is_empty() {
-                    let text = std::mem::take(&mut self.new_text);
-                    self.insert(settings, usize::MAX, text);
-                    self.removed = None;
+                if self.pending().is_some() {
+                    self.add_pending(settings);
                     ui.data_mut(|data| data.insert_temp(Id::unique("to the end"), true));
                 }
                 field.request_focus();
@@ -479,7 +501,7 @@ impl View {
         change
     }
 
-    fn settings(&mut self, ui: &mut Ui, settings: &mut Settings, around: &Around) -> Option<Act> {
+    fn settings(&self, ui: &mut Ui, settings: &mut Settings, around: &Around) -> Option<Act> {
         let mut act = None;
         ui.horizontal(|ui| {
             ui.set_min_height(42.0);
@@ -494,15 +516,11 @@ impl View {
         ui.add_space(8.0);
         if more_button(ui, settings.more).clicked() {
             settings.more = !settings.more;
-            act = Some(Act::Grow(if settings.more { OPTIONS } else { -self.options }));
-            if around.choosing_key {
-                act = Some(Act::KeepKey);
-            }
+            act = Some(Act::Options(settings.more));
         }
         if !settings.more {
             return act;
         }
-        let top = ui.cursor().top();
         option(ui, "Order", |ui| {
             let name = |order| match order {
                 Order::TopToBottom => "Top to bottom",
@@ -543,7 +561,6 @@ impl View {
             }
             button
         });
-        self.options = ui.cursor().top() - top;
         act
     }
 }
@@ -659,10 +676,8 @@ fn big_button(
     ink: Color32,
     enabled: bool,
 ) -> bool {
-    // Both are in the same place, and the second click of a double click is not for the other one.
-    let id = Id::unique(name);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let response = ui.interact(area, id, sense);
+    let response = ui.interact(area, Id::unique(name), sense);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, format!("{name}, {key}")));
     let fade = |color: Color32| {
         let amount = if !enabled {

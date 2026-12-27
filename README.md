@@ -11,7 +11,8 @@ text should go. F12 starts and stops it from any window.
   Shift or the Windows key.
 - It can't type in a program that runs as administrator, because Windows doesn't allow that.
 
-Everything is saved in `%APPDATA%\Typework\settings.json`.
+Everything is saved in `%APPDATA%\Typework\settings.json`, as plain text, so don't put a password in it. The log beside it has
+errors and when runs start and stop, but never your texts.
 
 ## Development
 

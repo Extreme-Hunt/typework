@@ -73,8 +73,13 @@ impl Settings {
     }
 
     pub fn has_text(&self) -> bool {
-        self.texts.iter().any(|text| !text.trim().is_empty())
+        self.texts.iter().any(|text| is_text(text))
     }
+}
+
+/// Whether there is something in it to type. Control characters are never typed.
+pub fn is_text(text: &str) -> bool {
+    text.chars().any(|c| !c.is_control() && !c.is_whitespace())
 }
 
 /// Whether nobody needs this key to write or to edit a text, because other programs don't get it.
@@ -82,7 +87,6 @@ pub fn can_start(key: u16) -> bool {
     matches!(key,
         0x13 // Pause
         | 0x2C | 0x2D // Print Screen, Insert
-        | 0x60..=0x6F // the numpad
         | 0x70..=0x87 // F1 to F24
         | 0x91 // Scroll Lock
         | 0xA6..=0xB7 // browser, sound and media
@@ -111,10 +115,13 @@ mod tests {
 
     #[test]
     fn keys_for_typing_cannot_start() {
-        // Backspace, Tab, Enter, Shift, Ctrl, Alt, Esc, Space, arrows, Delete, 0, A, Windows, comma.
-        for key in [8, 9, 13, 16, 17, 18, 27, 32, 0x25, 0x28, 0x2E, 0x30, 0x41, 0x5B, 0xBC] {
+        // Backspace, Tab, Enter, Shift, Ctrl, Alt, Esc, Space, arrows, Delete, 0, A, Windows, 0 and + on
+        // the numpad, comma.
+        for key in
+            [8, 9, 13, 16, 17, 18, 27, 32, 0x25, 0x28, 0x2E, 0x30, 0x41, 0x5B, 0x60, 0x6B, 0xBC]
+        {
             assert!(!can_start(key), "{key:#x}");
         }
-        assert!([F12, 0x70, 0x13, 0x60].into_iter().all(can_start));
+        assert!([F12, 0x70, 0x13, 0x2D].into_iter().all(can_start));
     }
 }
