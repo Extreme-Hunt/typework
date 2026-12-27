@@ -24,6 +24,9 @@ pub enum Outcome {
     Crashed,
 }
 
+/// Someone who presses the key this soon after a run ended by itself wanted to stop it.
+const JUST_ENDED: Duration = Duration::from_secs(1);
+
 #[derive(Default)]
 struct Inner {
     settings: Settings,
@@ -31,6 +34,8 @@ struct Inner {
     outcome: Option<Outcome>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// When a run last ended by itself.
+    ended: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -65,9 +70,17 @@ impl Controls {
         self.lock().outcome.take()
     }
 
+    /// For the start and stop key.
     pub fn toggle(&self) {
-        let running = self.lock().status.is_some();
-        if running { self.stop() } else { self.start() }
+        let inner = self.lock();
+        let running = inner.status.is_some();
+        let just_ended = inner.ended.is_some_and(|ended| ended.elapsed() < JUST_ENDED);
+        drop(inner);
+        if running {
+            self.stop();
+        } else if !just_ended {
+            self.start();
+        }
     }
 
     pub fn stop(&self) {
@@ -109,6 +122,8 @@ impl Controls {
 
     fn work(&self, mut run: Run, stop: &AtomicBool) -> Outcome {
         let mut eyes = Eyes::default();
+        // Forgets the clicks from before the run.
+        eyes.look(None);
         let mut shown = run.status();
         let end = loop {
             if stop.load(Relaxed) {
@@ -147,6 +162,8 @@ impl Drop for Over {
         let mut inner = self.0.lock();
         inner.status = None;
         inner.outcome = Some(self.1);
+        let stopped = matches!(self.1, Outcome::Ended(End::Stopped, _));
+        inner.ended = (!stopped).then(Instant::now);
         drop(inner);
         (self.0.changed)();
     }
@@ -166,6 +183,21 @@ mod tests {
         });
         assert!(crash.join().is_err());
         assert_eq!((controls.status(), controls.outcome()), (None, Some(Outcome::Crashed)));
+    }
+
+    #[test]
+    fn a_key_for_a_run_that_just_ended_starts_nothing() {
+        let settings = Settings { texts: vec!["a".into()], countdown: 60, ..Settings::default() };
+        let controls = Controls::new(settings, || {});
+        drop(Over(controls.clone(), Outcome::Ended(End::WindowClosed, 1)));
+        controls.toggle();
+        let started = controls.status().is_some();
+        controls.close();
+        assert!(!started);
+        sleep(JUST_ENDED);
+        controls.toggle();
+        assert!(controls.status().is_some());
+        controls.close();
     }
 
     /// Never types: it stops during the countdown.

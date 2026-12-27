@@ -13,8 +13,8 @@ use std::sync::{
 use std::time::Duration;
 use windows::Win32::{
     Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, RECT,
-        WPARAM,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM,
+        LRESULT, RECT, WPARAM,
     },
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect},
     Security::{
@@ -64,6 +64,11 @@ fn is_down(key: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(key.0.into()) < 0 }
 }
 
+/// Also if it was pressed and let go since the last look, because a tap on a touchpad is that short.
+fn was_down(key: VIRTUAL_KEY) -> bool {
+    unsafe { GetAsyncKeyState(key.0.into()) != 0 }
+}
+
 fn modifier_is_down() -> bool {
     [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(is_down)
 }
@@ -93,7 +98,9 @@ impl Eyes {
             target_exists: target
                 .is_none_or(|target| unsafe { IsWindow(Some(HWND(target as _))).as_bool() }),
             modifier: modifier_is_down(),
-            mouse_button: [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].into_iter().any(is_down),
+            alt: is_down(VK_MENU),
+            // Asks for all three, because asking also forgets.
+            mouse_button: [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].map(was_down).contains(&true),
         }
     }
 }
@@ -304,6 +311,7 @@ fn answer(key: u16, down: bool, own: bool) -> (bool, Option<Event>) {
     if KEPT.load(Relaxed) == key && now - KEPT_AT.swap(now, Relaxed) < REPEAT {
         return (true, None);
     }
+    let _ = KEPT.compare_exchange(key, 0, Relaxed, Relaxed);
     if !own {
         choose_key(false);
     }
@@ -376,12 +384,15 @@ pub fn hear_own_window() {
 /// Returns false if Typework is open already, because two would share the key and the settings. That
 /// window then comes to the front.
 pub fn is_first(title: &str) -> bool {
-    unsafe {
-        let mutex = CreateMutexW(None, false, &HSTRING::from(format!("Local\\{title}")));
-        // Windows lets go of it when the program ends.
-        if mutex.is_err() || GetLastError() != ERROR_ALREADY_EXISTS {
-            return true;
+    match other_copy(title) {
+        None => return true,
+        Some(true) => {}
+        Some(false) => {
+            alert("Typework is open already, as administrator. Close that one first.");
+            return false;
         }
+    }
+    unsafe {
         if let Ok(window) = FindWindowW(w!("Window Class"), &HSTRING::from(title)) {
             if IsIconic(window).as_bool() {
                 let _ = ShowWindow(window, SW_RESTORE);
@@ -389,6 +400,17 @@ pub fn is_first(title: &str) -> bool {
             let _ = SetForegroundWindow(window);
         }
         false
+    }
+}
+
+/// Whether another copy is open, and if so, whether we may use its mutex.
+fn other_copy(title: &str) -> Option<bool> {
+    let mutex = unsafe { CreateMutexW(None, false, &HSTRING::from(format!("Local\\{title}"))) };
+    // Windows lets go of it when the program ends.
+    match mutex {
+        Err(error) if error.code() == ERROR_ACCESS_DENIED.to_hresult() => Some(false),
+        Ok(_) if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS => Some(true),
+        _ => None,
     }
 }
 
@@ -419,6 +441,10 @@ pub fn alert(text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Security::{
+        ACL_REVISION, InitializeAcl, InitializeSecurityDescriptor, PSECURITY_DESCRIPTOR,
+        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl,
+    };
 
     #[test]
     fn rights_are_compared() {
@@ -477,6 +503,36 @@ mod tests {
         KEPT_AT.store(milliseconds() - REPEAT, Relaxed);
         assert_eq!(answer(F8, true, true), (true, Some(Event::Pressed)));
         assert_eq!(answer(F8, false, true), (true, None));
+
+        // The same, but now it is for another program, which also needs the release.
+        assert_eq!(answer(F8, true, true), (true, Some(Event::Pressed)));
+        KEPT_AT.store(milliseconds() - REPEAT, Relaxed);
+        set_key(F9);
+        assert_eq!(answer(F8, true, true), (false, None));
+        assert_eq!(answer(F8, false, true), (false, None));
         set_running(false);
+    }
+
+    #[test]
+    fn a_copy_with_other_rights_is_noticed() {
+        assert_eq!(other_copy("Typework unit test 1"), None);
+        assert_eq!(other_copy("Typework unit test 1"), Some(true));
+        // A mutex that nobody may open, such as that of a copy that runs as administrator.
+        let name = HSTRING::from("Local\\Typework unit test 2");
+        let mut list = [0_u32; 2];
+        let mut rights = SECURITY_DESCRIPTOR::default();
+        let own = PSECURITY_DESCRIPTOR((&raw mut rights).cast());
+        unsafe {
+            InitializeAcl(list.as_mut_ptr().cast(), 8, ACL_REVISION).unwrap();
+            InitializeSecurityDescriptor(own, 1).unwrap();
+            SetSecurityDescriptorDacl(own, true, Some(list.as_ptr().cast()), false).unwrap();
+            let attributes = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: own.0,
+                ..Default::default()
+            };
+            CreateMutexW(Some(&attributes), false, &name).unwrap();
+        }
+        assert_eq!(other_copy("Typework unit test 2"), Some(false));
     }
 }

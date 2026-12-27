@@ -96,9 +96,10 @@ def main():
         app.close()
 
         app = App(texts=["hello"], every=1, countdown=0, stop_after=1, more=True)
-        front(app.window); key(F12); time.sleep(1.2); old = b.text(); check("waits while Typework is in front", b.text() == old)
+        front(b.window); front(app.window); key(F12); time.sleep(1.2); old = a.text(), b.text(); check("waits while Typework is in front", (a.text(), b.text()) == old)
+        u.ShowWindow(app.window, 6); time.sleep(1.5); check("minimizing doesn't choose the next window", (a.text(), b.text()) == old, (a.text(), b.text())); old = old[1]
         front(b.window); check("types where someone clicks", until(lambda: b.text() == old + "hello\n"), b.text())
-        time.sleep(.3)
+        time.sleep(.3); u.ShowWindow(app.window, 9); time.sleep(.5)
         c = w.POINT(0, 0); u.ClientToScreen(app.window, ctypes.byref(c)); s = u.GetDpiForWindow(app.window) / 96
 
         front(app.window)
@@ -137,6 +138,9 @@ def main():
         app = App(move=False, texts=["hello"], more=True)
         r, free = rect(app.window), w.RECT(); u.SystemParametersInfoW(48, 0, ctypes.byref(free), 0)
         check("the window is above the taskbar", r.top >= free.top and r.bottom <= free.bottom + 12, (r.top, r.bottom, free.bottom))
+        front(app.window); c = w.POINT(0, 0); u.ClientToScreen(app.window, ctypes.byref(c))
+        click(c.x + 150 * s, c.y + 88 * s); key(ord("Z")); time.sleep(.1); u.ShowWindow(app.window, 6)
+        check("saves while minimized, also a text that isn't added", until(lambda: app.saved().get("texts") == ["hello", "z"], 3), app.saved())
         app.close()
 
         app = App(texts=["abcdefghijklmnopqrstuvwxyz"], every=1, countdown=0, speed=10)

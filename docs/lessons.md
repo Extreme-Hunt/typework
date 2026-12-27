@@ -12,3 +12,7 @@
 - A window that grows has to stay above the taskbar. Check its place on the screen, not only its picture.
 - Two buttons in the same place both get a click of a double click.
 - Before stopping a test with real input, check whether it has begun. Its windows stay behind.
+- The window in front isn't always one that someone chose. Minimizing a window brings the next one to the front.
+- Windows can shut down without `on_exit`, and a minimized window only gets `logic`, not `ui`. Save there.
+- What a run uses and what is saved have to be the same, so both come from `App::whole`.
+- A second review by someone who hasn't seen the first finds more than reading your own code again.

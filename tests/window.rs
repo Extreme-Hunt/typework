@@ -244,6 +244,56 @@ fn a_text_that_is_not_added_counts() {
     assert_eq!((texts(&harness), harness.state().view.pending()), (vec!["hello"], None));
 }
 
+fn typing(done: &str, rest: &str) -> Option<Status> {
+    let (done, rest) = (done.into(), rest.into());
+    Some(Status { shown: Shown::Typing, done, rest, number: 1, of: 1, sent: 0 })
+}
+
+#[test]
+fn a_long_text_scrolls_along_while_it_is_typed() {
+    let mut harness = open(&["one"]);
+    let words = "word ".repeat(200);
+    for (done, rest) in [(&words[..], ""), ("", &words[..])] {
+        harness.state_mut().around.status = typing(done, rest);
+        harness.run_steps(30);
+        let text = harness.get_by_label(&words).rect();
+        let below = harness.get_by_label("0 texts typed").rect().top();
+        let end_is_in_sight = text.bottom() < below;
+        assert_eq!(end_is_in_sight, rest.is_empty(), "{text:?} {below}");
+    }
+}
+
+#[test]
+fn a_screen_reader_hears_messages_and_pauses() {
+    let mut harness = open(&["one"]);
+    harness.state_mut().around.notice = Some("Finished: 1 text typed.".into());
+    harness.run_steps(3);
+    let live = |harness: &Harness<Test>, label: &str| {
+        harness.get_by_label(label).accesskit_node().live() != eframe::egui::accesskit::Live::Off
+    };
+    assert!(live(&harness, "Finished: 1 text typed."));
+    harness.state_mut().around.status = typing("o", "ne");
+    harness.run_steps(3);
+    assert!(live(&harness, "Text 1 of 1"));
+}
+
+#[test]
+fn the_keyboard_can_start_and_stop() {
+    let mut harness = open(&["one"]);
+    harness.get_by_label("Start, F12").focus();
+    harness.run_steps(2);
+    press(&mut harness, Key::Space);
+    assert_eq!(harness.state().acts, [Act::Start]);
+    harness.state_mut().around.status = typing("", "one");
+    harness.run_steps(30);
+    press(&mut harness, Key::Space);
+    assert_eq!(harness.state().acts, [Act::Start, Act::Stop]);
+    harness.state_mut().around.status = None;
+    harness.run_steps(30);
+    press(&mut harness, Key::Space);
+    assert_eq!(harness.state().acts, [Act::Start, Act::Stop, Act::Start]);
+}
+
 #[test]
 fn start_stays_in_sight_in_a_low_window() {
     let many: Vec<String> = (0..60).map(|n| n.to_string()).collect();

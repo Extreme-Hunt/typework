@@ -58,7 +58,7 @@ struct App {
     settings: Settings,
     /// What is on disk.
     saved: Settings,
-    /// What the next run uses, together with a text that isn't added yet.
+    /// The settings in the last frame, and the text that wasn't added yet.
     passed_on: Settings,
     pending: Option<String>,
     /// When the settings last changed, if that isn't saved yet.
@@ -190,15 +190,23 @@ impl App {
         self.around.notice = self.warning.clone();
     }
 
+    /// The settings together with a text that isn't added yet, for the next run and for the file.
+    fn whole(&self) -> Settings {
+        let mut whole = self.settings.clone();
+        whole.texts.extend(self.pending.clone());
+        whole
+    }
+
     /// Returns what went wrong.
     fn save(&mut self) -> Option<String> {
         self.changed = None;
-        if self.keep_file || self.settings == self.saved {
+        let whole = self.whole();
+        if self.keep_file || whole == self.saved {
             return None;
         }
-        match store::save(&self.folder, &self.settings) {
+        match store::save(&self.folder, &whole) {
             Ok(()) => {
-                self.saved = self.settings.clone();
+                self.saved = whole;
                 None
             }
             Err(error) => {
@@ -233,8 +241,8 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+impl App {
+    fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.receive();
         self.around.status = self.controls.status();
@@ -261,14 +269,11 @@ impl eframe::App for App {
         let act = self.view.show(ui, &mut self.settings, &self.around);
         let pending = self.view.pending();
         if self.settings != self.passed_on || pending != self.pending.as_deref() {
-            if self.settings != self.passed_on {
-                self.changed = Some(Instant::now());
-            }
-            self.passed_on = self.settings.clone();
+            self.changed = Some(Instant::now());
+            ctx.request_repaint_after(SAVE_AFTER);
             self.pending = pending.map(String::from);
-            let mut next = self.settings.clone();
-            next.texts.extend(self.pending.clone());
-            self.controls.set(&next);
+            self.passed_on = self.settings.clone();
+            self.controls.set(&self.whole());
             self.hush();
         }
         match act {
@@ -289,16 +294,28 @@ impl eframe::App for App {
             }
             None => {}
         }
-        if let Some(changed) = self.changed {
-            match SAVE_AFTER.checked_sub(changed.elapsed()) {
-                Some(left) => ctx.request_repaint_after(left),
-                None => {
-                    if let Some(problem) = self.save() {
-                        self.say(problem);
-                    }
-                }
-            }
+    }
+
+    /// Saves when the last change was a moment ago.
+    fn save_in_time(&mut self, ctx: &Context) {
+        let Some(changed) = self.changed else { return };
+        if let Some(left) = SAVE_AFTER.checked_sub(changed.elapsed()).filter(|left| !left.is_zero())
+        {
+            ctx.request_repaint_after(left);
+        } else if let Some(problem) = self.save() {
+            self.say(problem);
         }
+    }
+}
+
+impl eframe::App for App {
+    /// Also while the window is minimized and doesn't draw. Windows can shut down then, without `on_exit`.
+    fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.save_in_time(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        self.show(ui);
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
@@ -306,5 +323,73 @@ impl eframe::App for App {
         if let Some(problem) = self.save() {
             windows::alert(&problem);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::App as _;
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    /// Without the keyboard hook. The folder is empty.
+    fn open(name: &str) -> Harness<'static, App> {
+        let folder = std::env::temp_dir().join(format!("typework-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let settings = Settings { texts: vec!["old".into()], ..Settings::default() };
+        let app = App {
+            folder,
+            saved: settings.clone(),
+            passed_on: settings.clone(),
+            controls: Controls::new(settings.clone(), || {}),
+            settings,
+            pending: None,
+            changed: None,
+            keep_file: false,
+            events: mpsc::channel().1,
+            view: View::default(),
+            around: Around::default(),
+            warning: None,
+            grown: Some(0.0),
+        };
+        let mut ready = false;
+        let show = move |ui: &mut Ui, app: &mut App| {
+            if ready {
+                app.show(ui);
+            } else {
+                ui::set_up(ui.ctx());
+                ready = true;
+            }
+        };
+        let mut harness = Harness::builder().with_step_dt(0.03).build_ui_state(show, app);
+        harness.run_steps(4);
+        harness.get_by_label("New text").focus();
+        harness.run_steps(2);
+        harness.get_by_label("New text").type_text("new");
+        harness.run_steps(4);
+        harness
+    }
+
+    fn on_disk(app: &App) -> Vec<String> {
+        let texts = store::load(&app.folder).unwrap().0.texts;
+        let _ = std::fs::remove_dir_all(&app.folder);
+        texts
+    }
+
+    #[test]
+    fn closing_keeps_a_text_that_is_not_added() {
+        let mut harness = open("exit");
+        harness.state_mut().on_exit(None);
+        assert_eq!(on_disk(harness.state()), ["old", "new"]);
+    }
+
+    #[test]
+    fn saves_without_drawing() {
+        // As while the window is minimized.
+        let mut harness = open("hidden");
+        std::thread::sleep(SAVE_AFTER);
+        let ctx = harness.ctx.clone();
+        harness.state_mut().save_in_time(&ctx);
+        assert_eq!(on_disk(harness.state()), ["old", "new"]);
     }
 }

@@ -13,8 +13,8 @@ Plan: [Typework](plans/2026-12-27-typework.md), approved 2026-12-27 with a key a
 
 ## Review
 
-Built on 2026-12-27 and reviewed against `D:\projects\code-concerns`; all 12 findings are fixed. 37 automated tests, and 21
-checks with real windows, keys and clicks (`tests/real/test.py`).
+Built on 2026-12-27 and reviewed twice against `D:\projects\code-concerns`: 12 findings in the first round and 9 in the
+second, all fixed. 46 automated tests, and 23 checks with real windows, keys and clicks (`tests/real/test.py`).
 
-Not tried by hand: a window that runs as administrator, the lock screen, dragging a text with a real mouse, several screens
-and a screen reader.
+Not tried by hand: a window or a copy that runs as administrator, the lock screen, shutting down Windows, a touchpad,
+dragging a text with a real mouse, several screens and a screen reader.

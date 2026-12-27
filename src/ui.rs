@@ -11,8 +11,11 @@ use eframe::egui::{
     self, Align, Align2, Button, Color32, ComboBox, Context, CornerRadius, CursorIcon, DragValue,
     EventFilter, FontData, FontDefinitions, FontFamily, FontId, Frame, Id, Key, Layout, Margin,
     Rect, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextStyle, Theme,
-    Ui, UiBuilder, Visuals, WidgetInfo, WidgetText, accesskit::Role, pos2, text::LayoutJob,
-    text::TextWrapping, vec2,
+    Ui, UiBuilder, Visuals, WidgetInfo, WidgetText,
+    accesskit::{Live, Role},
+    pos2,
+    text::{CCursor, LayoutJob, TextWrapping},
+    vec2,
 };
 use std::ops::RangeInclusive;
 
@@ -189,6 +192,14 @@ impl View {
         if self.was_running != around.status.is_some() {
             self.was_running = !self.was_running;
             self.switched = Some(now);
+            // Someone who uses the keyboard can go on with the button that takes the place of the other.
+            let names = if self.was_running { ["Start", "Stop"] } else { ["Stop", "Start"] };
+            let [before, after] = names.map(Id::unique);
+            ui.memory_mut(|memory| {
+                if memory.has_focus(before) {
+                    memory.request_focus(after);
+                }
+            });
         }
         // Start and Stop are in the same place, and the second click of a double click is not for the other.
         let meant = self.switched.is_none_or(|switched| now - switched >= DOUBLE_CLICK);
@@ -323,11 +334,13 @@ impl View {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             undo = quiet_button(ui, "Undo", colors.ink).clicked();
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.label(text);
+                                let label = ui.label(text);
+                                announce(ui, &label);
                             });
                         });
                     } else {
-                        ui.add(egui::Label::new(text).wrap());
+                        let label = ui.add(egui::Label::new(text).wrap());
+                        announce(ui, &label);
                     }
                 });
             });
@@ -721,7 +734,9 @@ fn running(ui: &mut Ui, area: Rect, status: &Status) {
     ui.add_space(((area.height() - 290.0) / 2.0).max(0.0));
     ui.label(RichText::new(big).font(bold(64.0)));
     ui.add_space(4.0);
-    ui.label(RichText::new(say).size(18.0));
+    let say = ui.label(RichText::new(say).size(18.0));
+    // Not the seconds above it, which would never stop.
+    announce(&ui, &say);
     ui.add_space(22.0);
     Frame::new().fill(colors.card).corner_radius(12).inner_margin(16).show(&mut ui, |ui| {
         ui.set_width(area.width() - 32.0);
@@ -729,8 +744,13 @@ fn running(ui: &mut Ui, area: Rect, status: &Status) {
             let mut text = LayoutJob::default();
             text.append(&status.done, 0.0, format(bold(18.0), colors.ink));
             text.append(&status.rest, 0.0, format(FontId::proportional(18.0), colors.quiet));
+            text.wrap.max_width = ui.available_width();
+            let text = ui.painter().layout_job(text);
+            let now = text.pos_from_cursor(CCursor::new(status.done.chars().count()));
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                ui.add(egui::Label::new(text).wrap())
+                let label = ui.label(text);
+                // A long text scrolls along with the letters.
+                ui.scroll_to_rect(now.translate(label.rect.min.to_vec2()), None);
             });
         });
     });
@@ -740,6 +760,11 @@ fn running(ui: &mut Ui, area: Rect, status: &Status) {
         sent => format!("{sent} texts typed"),
     };
     ui.label(RichText::new(sent).color(colors.quiet));
+}
+
+/// Lets a screen reader say this whenever it changes.
+fn announce(ui: &Ui, label: &Response) {
+    ui.ctx().accesskit_node_builder(label.id, |node| node.set_live(Live::Polite));
 }
 
 /// Shows which control has the keyboard focus.

@@ -1,7 +1,7 @@
 # Typework
 
 Types your texts for you on Windows, in turn. Write a few texts, choose how often, press Start and click where the
-text should go. F12 starts and stops it from any window.
+text should go. F12 starts and stops it from any window, except one that runs as administrator.
 
 - One list of texts: add, change, remove, and drag them into another order.
 - A pause in seconds between two texts, with or without Enter after each.
