@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Licences of Typework</title>
+<style>body{font:16px/1.5 system-ui;max-width:50rem;margin:2rem auto;padding:0 1rem}pre{white-space:pre-wrap;font-size:13px}</style>
+<h1>Licences</h1>
+<p>Typework contains this work of others.</p>
+<h2>Lettering: Nunito</h2>
+<pre>@NUNITO@</pre>
+<h2>Lettering: Hack, for symbols that Nunito lacks</h2>
+<pre>@HACK@</pre>
+<h2>Emoji Icon Font</h2>
+<pre>@EMOJIICONS@</pre>
+{{#each licenses}}
+<h2>{{name}}</h2>
+<ul>{{#each used_by}}<li>{{crate.name}} {{crate.version}}</li>{{/each}}</ul>
+<pre>{{text}}</pre>
+{{/each}}
+</html>

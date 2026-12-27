@@ -15,11 +15,15 @@ text should go. F12 starts and stops it from any window, except one that runs as
 Everything is saved in `%APPDATA%\Typework\settings.json`, as plain text, so don't put a password in it. The log beside it has
 errors and when runs start and stop, but never your texts.
 
+Share only the installer. The program of a usual build contains the name of your Windows account.
+
 ## Development
 
 | | |
 |---|---|
 | Build | `cargo build --release` makes `target\release\typework.exe` |
+| Installer | `powershell -ExecutionPolicy Bypass -File packaging\windows\package.ps1` makes `dist\typework-<version>-windows-x64.msi`; the top of the script says what it needs |
+| Test the installer | `powershell -ExecutionPolicy Bypass -File packaging\windows\test-installer.ps1` |
 | Test | `cargo test` |
 | Pictures of the window | `cargo run --example pictures -- <folder>`, as raw RGBA after the width and height |
 | Test with real keys and clicks | `python tests/real/test.py target/release/typework.exe`, which waits until nobody uses the PC |

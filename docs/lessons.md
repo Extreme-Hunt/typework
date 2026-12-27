@@ -19,3 +19,5 @@
 - Try a safety rule on every ordinary way to do the task. "Only a clicked window" also blocked the taskbar and quick taps.
 - Nothing may move under the pointer after a click, because the second click of a double click then hits something else.
 - egui doesn't scroll to a control that gets the keyboard focus.
+- A usual Rust build contains the name of the Windows account. Share only what `packaging\windows\package.ps1` makes.
+- Windows PowerShell started from PowerShell 7 misses standard commands, unless `PSModulePath` is cleared first.
