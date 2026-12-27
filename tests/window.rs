@@ -1,0 +1,218 @@
+//! Uses the window as a person with a keyboard or a screen reader does.
+
+use eframe::egui::{Key, Pos2, Vec2, vec2};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
+use typework::{
+    model::{Order, Settings},
+    run::{Shown, Status},
+    ui::{self, Act, Around, View},
+};
+
+#[derive(Default)]
+struct Test {
+    view: View,
+    settings: Settings,
+    around: Around,
+    acts: Vec<Act>,
+}
+
+fn open(texts: &[&str]) -> Harness<'static, Test> {
+    let texts = texts.iter().map(|&text| text.into()).collect();
+    let test = Test { settings: Settings { texts, ..Settings::default() }, ..Test::default() };
+    let mut ready = false;
+    let mut harness = Harness::new_ui_state(
+        move |ui, test: &mut Test| {
+            if ready {
+                test.acts.extend(test.view.show(ui, &mut test.settings, &test.around));
+            } else {
+                ui::set_up(ui.ctx());
+                ready = true;
+            }
+        },
+        test,
+    );
+    harness.set_size(vec2(460.0, 900.0));
+    harness.run_steps(4);
+    harness
+}
+
+fn click(harness: &mut Harness<Test>, label: &str) {
+    harness.get_by_label(label).click();
+    harness.run_steps(4);
+}
+
+fn press(harness: &mut Harness<Test>, key: Key) {
+    harness.key_press(key);
+    harness.run_steps(4);
+}
+
+fn write(harness: &mut Harness<Test>, text: &str) {
+    harness.event(eframe::egui::Event::Text(text.into()));
+    harness.run_steps(4);
+}
+
+fn texts<'a>(harness: &'a Harness<Test>) -> Vec<&'a str> {
+    harness.state().settings.texts.iter().map(String::as_str).collect()
+}
+
+#[test]
+fn texts_are_added_with_enter_or_the_button() {
+    let mut harness = open(&[]);
+    click(&mut harness, "New text");
+    write(&mut harness, "one");
+    press(&mut harness, Key::Enter);
+    // The field keeps the focus, so that the next one can be written at once.
+    write(&mut harness, "two");
+    click(&mut harness, "Add");
+    press(&mut harness, Key::Enter);
+    assert_eq!(texts(&harness), ["one", "two"]);
+}
+
+#[test]
+fn a_text_is_changed_in_its_row() {
+    let mut harness = open(&["one", "two"]);
+    click(&mut harness, "Text 2");
+    press(&mut harness, Key::End);
+    write(&mut harness, "!");
+    assert_eq!(texts(&harness), ["one", "two!"]);
+}
+
+#[test]
+fn a_removed_text_comes_back_in_its_place() {
+    let mut harness = open(&["one", "two", "three"]);
+    click(&mut harness, "Remove text 2");
+    assert_eq!(texts(&harness), ["one", "three"]);
+    click(&mut harness, "Undo");
+    assert_eq!(texts(&harness), ["one", "two", "three"]);
+    assert!(harness.query_by_label("Undo").is_none());
+}
+
+const MOVE: &str = "drag, or press the up and down arrows";
+
+#[test]
+fn the_order_changes_with_the_arrow_keys() {
+    let mut harness = open(&["one", "two", "three"]);
+    harness.get_by_label(&format!("Move text 1: {MOVE}")).focus();
+    harness.run_steps(2);
+    for expected in [["two", "one", "three"], ["two", "three", "one"], ["two", "three", "one"]] {
+        press(&mut harness, Key::ArrowDown);
+        assert_eq!(texts(&harness), expected);
+    }
+    press(&mut harness, Key::ArrowUp);
+    assert_eq!(texts(&harness), ["two", "one", "three"]);
+}
+
+#[test]
+fn the_order_changes_by_dragging() {
+    let mut harness = open(&["one", "two", "three", "four"]);
+    let start = harness.get_by_label(&format!("Move text 1: {MOVE}")).rect().center();
+    harness.drag_at(start);
+    harness.run_steps(2);
+    for step in 1..=11 {
+        harness.hover_at(start + Vec2::DOWN * 10.0 * step as f32);
+        harness.run_steps(2);
+    }
+    harness.drop_at(start + Vec2::DOWN * 110.0);
+    harness.run_steps(4);
+    assert_eq!(texts(&harness), ["two", "three", "one", "four"]);
+}
+
+#[test]
+fn start_needs_a_text() {
+    let mut harness = open(&[" "]);
+    assert!(harness.get_by_label("Start, F12").accesskit_node().is_disabled());
+    click(&mut harness, "Start, F12");
+    assert!(harness.state().acts.is_empty());
+    let mut harness = open(&["one"]);
+    click(&mut harness, "Start, F12");
+    assert_eq!(harness.state().acts, [Act::Start]);
+}
+
+#[test]
+fn options_are_behind_a_button() {
+    let mut harness = open(&["one"]);
+    assert!(harness.query_by_label("Countdown in seconds").is_none());
+    click(&mut harness, "Press Enter after each text");
+    assert!(!harness.state().settings.enter);
+    click(&mut harness, "More options");
+    assert!(matches!(harness.state().acts[..], [Act::Grow(more)] if more > 200.0));
+    harness.get_by_label("Countdown in seconds");
+    click(&mut harness, "Start and stop key: F12");
+    assert_eq!(harness.state().acts.last(), Some(&Act::ChooseKey));
+    harness.state_mut().around.choosing_key = true;
+    harness.run_steps(2);
+    click(&mut harness, "Start and stop key: Press a key");
+    assert_eq!(harness.state().acts.last(), Some(&Act::KeepKey));
+    harness.state_mut().around.choosing_key = false;
+    harness.state_mut().settings.key = 0x77;
+    harness.run_steps(2);
+    harness.get_by_label("Start, F8");
+    let order = field(&harness, "Order");
+    harness.hover_at(order);
+    harness.drag_at(order);
+    harness.drop_at(order);
+    harness.run_steps(4);
+    click(&mut harness, "Random");
+    assert_eq!(harness.state().settings.order, Order::Random);
+}
+
+/// The middle of the field with this label, which is to the right of the label itself.
+fn field(harness: &Harness<Test>, label: &str) -> Pos2 {
+    let places = harness.get_all_by_label(label).map(|node| node.rect().center());
+    places.max_by(|a, b| a.x.total_cmp(&b.x)).unwrap()
+}
+
+#[test]
+fn numbers_can_be_typed_and_zero_has_a_name() {
+    let mut harness = open(&["one"]);
+    harness.state_mut().settings.more = true;
+    harness.run_steps(4);
+    for (label, typed, expected) in [
+        ("Countdown in seconds", "0", 0),
+        ("Countdown in seconds", "off", 0),
+        ("Countdown in seconds", "10", 10),
+        ("Countdown in seconds", "999", 60),
+    ] {
+        let place = field(&harness, label);
+        harness.hover_at(place);
+        harness.drag_at(place);
+        harness.drop_at(place);
+        harness.run_steps(4);
+        write(&mut harness, typed);
+        press(&mut harness, Key::Enter);
+        assert_eq!(harness.state().settings.countdown, expected, "{typed}");
+    }
+}
+
+#[test]
+fn a_run_shows_only_itself_and_stop() {
+    let mut harness = open(&["one"]);
+    harness.state_mut().around.status = Some(Status {
+        shown: Shown::Typing,
+        done: "o".into(),
+        rest: "ne".into(),
+        number: 1,
+        of: 1,
+        sent: 0,
+    });
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Add").is_none());
+    click(&mut harness, "Stop, F12");
+    assert_eq!(harness.state().acts, [Act::Stop]);
+}
+
+#[test]
+fn start_stays_in_sight_in_a_low_window() {
+    let many: Vec<String> = (0..60).map(|n| n.to_string()).collect();
+    let mut harness = open(&many.iter().map(String::as_str).collect::<Vec<_>>());
+    harness.state_mut().settings.more = true;
+    for height in [420.0, 640.0, 1000.0] {
+        harness.set_size(vec2(400.0, height));
+        harness.run_steps(6);
+        let start = harness.get_by_label("Start, F12").rect();
+        assert!(start.bottom() <= height && start.height() >= 60.0, "{height}: {start:?}");
+    }
+}

@@ -1,0 +1,26 @@
+# Typework
+
+Types your texts for you on Windows, in turn. Write a few texts, choose how often, press Start and click where the
+text should go. F12 starts and stops it from any window.
+
+- One list of texts: add, change, remove, and drag them into another order.
+- A pause in seconds between two texts, with or without Enter after each.
+- More options: random order, stop after a number of texts, letters per second, the countdown (0 is off) and the start
+  and stop key.
+- It types only in the window that you chose. It pauses while another window is in front, or while you hold Ctrl, Alt,
+  Shift or the Windows key.
+- It can't type in a program that runs as administrator, because Windows doesn't allow that.
+
+Everything is saved in `%APPDATA%\Typework\settings.json`.
+
+## Development
+
+| | |
+|---|---|
+| Build | `cargo build --release` makes `target\release\typework.exe` |
+| Test | `cargo test` |
+| Pictures of the window | `cargo run --example pictures -- <folder>` |
+| Test with real keys and clicks | `python tests/real/test.py target/release/typework.exe`, which waits until nobody uses the PC |
+
+`TYPEWORK_DIR` chooses another folder for the settings. The font is Nunito, under the SIL Open Font License
+(`assets/OFL.txt`).
