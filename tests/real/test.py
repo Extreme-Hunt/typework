@@ -100,6 +100,9 @@ def main():
         u.ShowWindow(app.window, 6); time.sleep(1.5); check("minimizing doesn't choose the next window", (a.text(), b.text()) == old, (a.text(), b.text())); old = old[1]
         front(b.window); check("types where someone clicks", until(lambda: b.text() == old + "hello\n"), b.text())
         time.sleep(.3); u.ShowWindow(app.window, 9); time.sleep(.5)
+        front(b.window); front(app.window); old = b.text(); key(F12); time.sleep(.5)
+        key(0x12, True); key(9); key(0x12, False)
+        check("types where someone switches with Alt+Tab", until(lambda: b.text() == old + "hello\n"), b.text()); time.sleep(.3)
         c = w.POINT(0, 0); u.ClientToScreen(app.window, ctypes.byref(c)); s = u.GetDpiForWindow(app.window) / 96
 
         front(app.window)

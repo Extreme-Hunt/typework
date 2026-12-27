@@ -384,6 +384,23 @@ mod tests {
     }
 
     #[test]
+    fn a_run_uses_what_is_on_the_screen() {
+        // It stops during the countdown, so it never types.
+        let mut harness = open("run");
+        harness.state_mut().settings.countdown = 60;
+        harness.state_mut().settings.texts[0] = "changed".into();
+        harness.run_steps(4);
+        harness.get_by_label("Start, F12").click();
+        harness.run_steps(4);
+        let status = harness.state().controls.status();
+        let texts = harness.state().settings.texts.clone();
+        harness.state().controls.close();
+        let status = status.unwrap();
+        assert_eq!((status.rest.as_str(), status.of), ("changed", 2));
+        assert_eq!(texts, ["changed", "new"]);
+    }
+
+    #[test]
     fn saves_without_drawing() {
         // As while the window is minimized.
         let mut harness = open("hidden");

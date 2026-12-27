@@ -85,9 +85,106 @@ fn a_removed_text_comes_back_in_its_place() {
     let mut harness = open(&["one", "two", "three"]);
     click(&mut harness, "Remove text 2");
     assert_eq!(texts(&harness), ["one", "three"]);
+    harness.run_steps(20);
     click(&mut harness, "Undo");
     assert_eq!(texts(&harness), ["one", "two", "three"]);
     assert!(harness.query_by_label("Undo").is_none());
+}
+
+#[test]
+fn a_double_click_removes_one_text() {
+    for number in 1..=4 {
+        let mut harness = open(&["one", "two", "three", "four"]);
+        harness.set_size(vec2(460.0, 640.0));
+        harness.run_steps(4);
+        let cross = harness.get_by_label(&format!("Remove text {number}")).rect().center();
+        for _ in 0..2 {
+            harness.drag_at(cross);
+            harness.drop_at(cross);
+            harness.run_steps(3);
+        }
+        assert_eq!(texts(&harness).len(), 3, "{number}");
+        harness.run_steps(20);
+        let undo = harness.get_by_label("Undo").rect().center();
+        for _ in 0..2 {
+            harness.drag_at(undo);
+            harness.drop_at(undo);
+            harness.run_steps(3);
+        }
+        assert_eq!(texts(&harness), ["one", "two", "three", "four"]);
+    }
+}
+
+#[test]
+fn every_removed_text_comes_back() {
+    let mut harness = open(&["one", "two", "three"]);
+    for _ in 0..3 {
+        click(&mut harness, "Remove text 1");
+        harness.run_steps(20);
+    }
+    for _ in 0..3 {
+        click(&mut harness, "Undo");
+        harness.run_steps(20);
+    }
+    assert_eq!(texts(&harness), ["one", "two", "three"]);
+}
+
+#[test]
+fn removing_does_not_move_the_other_texts() {
+    let mut harness = open(&["one", "two", "three"]);
+    let before = harness.get_by_label("Text 1").rect();
+    click(&mut harness, "Remove text 3");
+    assert_eq!(harness.get_by_label("Text 1").rect(), before);
+}
+
+#[test]
+fn the_keyboard_stays_where_a_text_was_removed() {
+    let mut harness = open(&["one", "two", "three"]);
+    harness.get_by_label("Remove text 2").focus();
+    harness.run_steps(2);
+    for next in ["Remove text 2", "Remove text 1", "New text"] {
+        press(&mut harness, Key::Space);
+        harness.run_steps(20);
+        assert!(harness.get_by_label(next).is_focused(), "{next}");
+    }
+}
+
+#[test]
+fn what_has_the_keyboard_is_in_sight() {
+    let many: Vec<String> = (0..30).map(|n| n.to_string()).collect();
+    let mut harness = open(&many.iter().map(String::as_str).collect::<Vec<_>>());
+    harness.set_size(vec2(460.0, 640.0));
+    harness.state_mut().settings.more = true;
+    harness.run_steps(4);
+    let in_sight = |harness: &Harness<Test>, label: &str| {
+        let area = harness.get_by_label(label).rect();
+        let start = harness.get_by_label("Start, F12").rect().top();
+        assert!(area.top() >= 0.0 && area.bottom() <= start, "{label}: {area:?}");
+    };
+    for label in ["Start and stop key: F12", "Text 25", "Remove text 3", "Remove text 28"] {
+        harness.get_by_label(label).focus();
+        harness.run_steps(30);
+        in_sight(&harness, label);
+    }
+    harness.get_by_label(&format!("Move text 1: {MOVE}")).focus();
+    harness.run_steps(30);
+    for _ in 0..15 {
+        press(&mut harness, Key::ArrowDown);
+    }
+    harness.run_steps(30);
+    assert_eq!(texts(&harness)[15], "0");
+    in_sight(&harness, &format!("Move text 16: {MOVE}"));
+}
+
+#[test]
+fn everything_fits_in_the_smallest_window() {
+    let mut harness = open(&["one"]);
+    harness.set_size(ui::LEAST_SIZE.into());
+    harness.state_mut().around.status = typing(&"word ".repeat(200), "");
+    harness.state_mut().around.status.as_mut().unwrap().shown = Shown::Modifier;
+    harness.run_steps(30);
+    let sent = harness.get_by_label("0 texts typed").rect();
+    assert!(sent.bottom() <= harness.get_by_label("Stop, F12").rect().top(), "{sent:?}");
 }
 
 const MOVE: &str = "drag, or press the up and down arrows";

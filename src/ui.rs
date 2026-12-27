@@ -20,7 +20,7 @@ use eframe::egui::{
 use std::ops::RangeInclusive;
 
 pub const SIZE: [f32; 2] = [460.0, 640.0];
-pub const LEAST_SIZE: [f32; 2] = [400.0, 420.0];
+pub const LEAST_SIZE: [f32; 2] = [400.0, 450.0];
 const WIDEST: f32 = 560.0;
 const MARGIN: f32 = 24.0;
 const ROW: f32 = 52.0;
@@ -165,7 +165,10 @@ pub struct View {
     /// One for each text, so that a row keeps its cursor and its undo when it moves.
     ids: Vec<u64>,
     last_id: u64,
-    removed: Option<(usize, String)>,
+    /// The last one at the end.
+    removed: Vec<(usize, String)>,
+    /// When a text was last removed or brought back.
+    clicked: Option<f64>,
     /// How high everything below the list is, measured in the last frame.
     below: f32,
     /// When the run on the screen began or ended.
@@ -177,7 +180,8 @@ pub struct View {
 impl View {
     pub fn show(&mut self, ui: &mut Ui, settings: &mut Settings, around: &Around) -> Option<Act> {
         self.follow(settings);
-        let texts = settings.texts.iter().chain([&self.new_text]).map(String::as_str);
+        let texts =
+            settings.texts.iter().chain([&self.new_text]).chain(&around.notice).map(String::as_str);
         self.extra.cover(ui.ctx(), texts);
         let all = ui.max_rect();
         ui.painter().rect_filled(all, 0.0, palette(ui).back);
@@ -223,13 +227,13 @@ impl View {
         if self.pending().is_some() {
             let text = std::mem::take(&mut self.new_text);
             self.insert(settings, usize::MAX, text);
-            self.removed = None;
+            self.removed.clear();
         }
     }
 
     /// Someone starts over with what is in the list, so what was removed is gone.
     pub fn forget_removed(&mut self) {
-        self.removed = None;
+        self.removed.clear();
     }
 
     fn follow(&mut self, settings: &Settings) {
@@ -274,11 +278,19 @@ impl View {
                     ui.add_space(12.0);
                     self.add_row(ui, settings);
                     ui.add_space(14.0);
-                    self.notice(ui, settings, around);
+                    if let Some(notice) = &around.notice {
+                        bar(ui, |ui| {
+                            let label = ui.add(egui::Label::new(notice).wrap());
+                            announce(ui, &label);
+                        });
+                        ui.add_space(14.0);
+                    }
                     let above = ui.cursor().top() - top;
                     let room = area.height() - 2.0 * RING - above - self.below;
                     self.list(ui, settings, room.max(LEAST_LIST));
                     let list_end = ui.cursor().top();
+                    // Below the list, so that the texts stay in their place.
+                    self.undo(ui, settings);
                     ui.add_space(14.0);
                     act = self.settings(ui, settings, around);
                     self.below = ui.cursor().top() - list_end;
@@ -314,40 +326,50 @@ impl View {
         });
     }
 
-    fn notice(&mut self, ui: &mut Ui, settings: &mut Settings, around: &Around) {
-        let colors = palette(ui);
-        let text = match (&self.removed, &around.notice) {
-            (Some(_), _) => "Text removed.",
-            (None, Some(notice)) => notice,
-            (None, None) => return,
-        };
-        let mut undo = false;
-        Frame::new()
-            .fill(colors.soft)
-            .corner_radius(10)
-            .inner_margin(Margin::symmetric(14, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.set_min_height(32.0);
-                    if self.removed.is_some() {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            undo = quiet_button(ui, "Undo", colors.ink).clicked();
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                let label = ui.label(text);
-                                announce(ui, &label);
-                            });
-                        });
-                    } else {
-                        let label = ui.add(egui::Label::new(text).wrap());
-                        announce(ui, &label);
-                    }
-                });
-            });
-        ui.add_space(14.0);
-        if undo && let Some((at, text)) = self.removed.take() {
-            self.insert(settings, at, text);
+    fn undo(&mut self, ui: &mut Ui, settings: &mut Settings) {
+        if self.removed.is_empty() {
+            return;
         }
+        ui.add_space(14.0);
+        let button = bar(ui, |ui| {
+            let layout = Layout::right_to_left(Align::Center);
+            let button = ui.with_layout(layout, |ui| {
+                let button = quiet_button(ui, "Undo", palette(ui).ink);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let label = ui.label("Text removed.");
+                    announce(ui, &label);
+                });
+                button
+            });
+            button.inner
+        });
+        if button.clicked()
+            && self.is_meant(ui)
+            && let Some((at, text)) = self.removed.pop()
+        {
+            self.insert(settings, at, text);
+            if button.has_focus() && self.removed.is_empty() {
+                self.focus_on_cross(ui, at);
+            }
+        }
+    }
+
+    /// Whether a click on a cross or on "Undo" isn't the second one of a double click. The list has moved by
+    /// then, so that one would be for another text.
+    fn is_meant(&mut self, ui: &Ui) -> bool {
+        let now = ui.input(|input| input.time);
+        let meant = self.clicked.is_none_or(|clicked| now - clicked >= DOUBLE_CLICK);
+        if meant {
+            self.clicked = Some(now);
+        }
+        meant
+    }
+
+    /// For someone who uses the keyboard, when the text that they were at is gone or back.
+    fn focus_on_cross(&self, ui: &Ui, at: usize) {
+        let cross = self.ids.get(at).or(self.ids.last()).map(|&id| cross_id(id));
+        let next = cross.unwrap_or(Id::unique("new text"));
+        ui.memory_mut(|memory| memory.request_focus(next));
     }
 
     fn list(&mut self, ui: &mut Ui, settings: &mut Settings, room: f32) {
@@ -386,14 +408,19 @@ impl View {
                 ui.scroll_to_cursor(Some(Align::BOTTOM));
             }
             if let Some(at) = remove {
-                self.removed = Some((at, settings.texts.remove(at)));
-                self.ids.remove(at);
+                if self.is_meant(ui) {
+                    self.removed.push((at, settings.texts.remove(at)));
+                    let cross = cross_id(self.ids.remove(at));
+                    if ui.memory(|memory| memory.has_focus(cross)) {
+                        self.focus_on_cross(ui, at);
+                    }
+                }
             } else if let Some((from, to)) = moved {
                 let to = to.min(settings.texts.len() - 1);
                 let (text, id) = (settings.texts.remove(from), self.ids.remove(from));
                 settings.texts.insert(to, text);
                 self.ids.insert(to, id);
-                self.removed = None;
+                self.removed.clear();
                 ui.ctx().request_repaint();
             }
         });
@@ -443,10 +470,12 @@ impl View {
                 ui.input(|i| (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown)));
             if up && at > 0 {
                 change = Some(Change::MoveTo(at - 1));
+                ui.scroll_to_rect(area.translate(vec2(0.0, -ROW)), None);
             } else if down && !last {
                 change = Some(Change::MoveTo(at + 1));
+                ui.scroll_to_rect(area.translate(vec2(0.0, ROW)), None);
             }
-            inner_ring(ui, grip);
+            inner_ring(ui, &handle, grip);
         }
         if handle.hovered() || handle.dragged() || handle.has_focus() {
             for (x, y) in
@@ -485,10 +514,10 @@ impl View {
             ui.painter().galley(at.min, short, colors.ink);
         }
         if field.has_focus() {
-            inner_ring(ui, place.expand2(vec2(6.0, 0.0)));
+            inner_ring(ui, &field, place.expand2(vec2(6.0, 0.0)));
         }
 
-        let button = ui.interact(cross, id.with("remove"), Sense::click());
+        let button = ui.interact(cross, cross_id(self.ids[at]), Sense::click());
         button.widget_info(|| {
             WidgetInfo::labeled(Role::Button, true, format!("Remove text {number}"))
         });
@@ -502,7 +531,7 @@ impl View {
             ui.painter().line_segment(line, Stroke::new(2.0, ink));
         }
         if button.has_focus() {
-            inner_ring(ui, cross);
+            inner_ring(ui, &button, cross);
         }
         if button.clicked() {
             change = Some(Change::Remove);
@@ -583,6 +612,24 @@ const FIELD: f32 = 150.0;
 pub const OPTIONS: f32 = 5.0 * 52.0;
 
 const KEY: &str = "Start and stop key";
+
+/// The cross of the text with this number from `View::ids`.
+fn cross_id(id: u64) -> Id {
+    Id::unique(("remove", id))
+}
+
+/// Something to read above or below the list.
+fn bar<T>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> T) -> T {
+    let frame = Frame::new().fill(palette(ui).soft).corner_radius(10);
+    let shown = frame.inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.set_min_height(32.0);
+            content(ui)
+        })
+    });
+    shown.inner.inner
+}
 
 enum Change {
     Remove,
@@ -731,7 +778,9 @@ fn running(ui: &mut Ui, area: Rect, status: &Status) {
     };
     let mut ui =
         ui.new_child(UiBuilder::new().max_rect(area).layout(Layout::top_down(Align::Center)));
-    ui.add_space(((area.height() - 290.0) / 2.0).max(0.0));
+    // In the middle, but a long text needs all of a low window.
+    let above = ((area.height() - 290.0) / 2.0).min(area.height() - 340.0);
+    ui.add_space(above.max(0.0));
     ui.label(RichText::new(big).font(bold(64.0)));
     ui.add_space(4.0);
     let say = ui.label(RichText::new(say).size(18.0));
@@ -767,16 +816,25 @@ fn announce(ui: &Ui, label: &Response) {
     ui.ctx().accesskit_node_builder(label.id, |node| node.set_live(Live::Polite));
 }
 
+/// Scrolls to a control when it gets the keyboard focus, and not after that, so that the mouse can scroll on.
+fn show_focused(response: &Response) {
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+}
+
 /// Shows which control has the keyboard focus.
 fn ring(ui: &Ui, response: &Response) {
     if response.has_focus() {
+        show_focused(response);
         let line = Stroke::new(2.5, palette(ui).go);
         ui.painter().rect_stroke(response.rect.expand(2.0), 12, line, StrokeKind::Middle);
     }
 }
 
 /// The same inside the list, which cuts off what sticks out.
-fn inner_ring(ui: &Ui, area: Rect) {
+fn inner_ring(ui: &Ui, response: &Response, area: Rect) {
+    show_focused(response);
     let line = Stroke::new(2.5, palette(ui).go);
     ui.painter().rect_stroke(area.shrink(3.0), 8, line, StrokeKind::Inside);
 }

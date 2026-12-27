@@ -25,7 +25,7 @@ pub enum Outcome {
 }
 
 /// Someone who presses the key this soon after a run ended by itself wanted to stop it.
-const JUST_ENDED: Duration = Duration::from_secs(1);
+const JUST_ENDED: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 struct Inner {

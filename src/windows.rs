@@ -10,7 +10,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering::Relaxed},
     mpsc,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::{
     Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM,
@@ -21,7 +21,7 @@ use windows::Win32::{
         GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
         TOKEN_QUERY, TokenIntegrityLevel,
     },
-    System::SystemInformation::{GetLocalTime, GetTickCount64},
+    System::SystemInformation::{GetLocalTime, GetTickCount, GetTickCount64},
     System::Threading::{
         CreateMutexW, GetCurrentThread, OpenProcess, OpenProcessToken,
         PROCESS_QUERY_LIMITED_INFORMATION, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
@@ -79,6 +79,25 @@ fn modifier_is_down() -> bool {
 #[derive(Default)]
 pub struct Eyes {
     last: Option<(isize, Front)>,
+    /// The last window in front that isn't a part of Windows.
+    open: Option<HWND>,
+    /// When that was minimized or closed.
+    gone: Option<Instant>,
+}
+
+/// How long Windows can take to bring another window to the front.
+const SWITCH: Duration = Duration::from_millis(500);
+
+fn is_on_screen(window: HWND) -> bool {
+    unsafe { IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool() }
+}
+
+/// Whether someone used the mouse, the keyboard or the screen in the last second.
+fn input_is_recent() -> bool {
+    let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    unsafe {
+        GetLastInputInfo(&mut last).as_bool() && GetTickCount().wrapping_sub(last.dwTime) < 1000
+    }
 }
 
 impl Eyes {
@@ -93,12 +112,21 @@ impl Eyes {
                 front
             }
         };
+        if self.open.is_some_and(|open| !is_on_screen(open)) {
+            self.open = None;
+            self.gone = Some(Instant::now());
+        }
+        let own = process_of(window) == std::process::id();
+        if (own || front != Front::Nothing) && is_on_screen(window) {
+            self.open = Some(window);
+        }
         World {
             front,
             target_exists: target
                 .is_none_or(|target| unsafe { IsWindow(Some(HWND(target as _))).as_bool() }),
             modifier: modifier_is_down(),
-            alt: is_down(VK_MENU),
+            input: input_is_recent(),
+            gone: self.gone.is_some_and(|gone| gone.elapsed() < SWITCH),
             // Asks for all three, because asking also forgets.
             mouse_button: [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].map(was_down).contains(&true),
         }

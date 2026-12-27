@@ -16,3 +16,6 @@
 - Windows can shut down without `on_exit`, and a minimized window only gets `logic`, not `ui`. Save there.
 - What a run uses and what is saved have to be the same, so both come from `App::whole`.
 - A second review by someone who hasn't seen the first finds more than reading your own code again.
+- Try a safety rule on every ordinary way to do the task. "Only a clicked window" also blocked the taskbar and quick taps.
+- Nothing may move under the pointer after a click, because the second click of a double click then hits something else.
+- egui doesn't scroll to a control that gets the keyboard focus.

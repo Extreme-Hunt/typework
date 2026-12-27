@@ -10,8 +10,6 @@ const SETTLE: Duration = Duration::from_millis(600);
 /// The same before the first letter in the chosen window. A window that comes to the front needs a moment
 /// before it gives the letters to the right box.
 const RESUME: Duration = Duration::from_millis(300);
-/// How long Windows can take to bring a window to the front after someone lets go of Alt.
-const SWITCH: Duration = Duration::from_millis(500);
 /// How often to look whether something changed.
 const LOOK: Duration = Duration::from_millis(20);
 
@@ -34,8 +32,10 @@ pub struct World {
     /// Ctrl, Alt, Shift or the Windows key, which would turn a letter into a shortcut.
     pub modifier: bool,
     pub mouse_button: bool,
-    /// Alt, with which someone switches to another window.
-    pub alt: bool,
+    /// Whether someone used the mouse, the keyboard or the screen in the last second.
+    pub input: bool,
+    /// Whether the window that was in front has just been minimized or closed, so that Windows chose another.
+    pub gone: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,10 +102,9 @@ pub struct Run {
     target: Option<isize>,
     /// What is in front, and since when it is left alone there.
     front: Option<(Front, Instant)>,
-    /// Whether someone chose what is in front: they started the run there, clicked it, or switched to it.
-    /// A window can also come to the front by itself, or because Typework is minimized.
-    chosen: bool,
-    alt: Option<Instant>,
+    /// The window that someone started the run in, switched to or clicked. Another one can come to the front
+    /// by itself, or because Typework is minimized.
+    chosen: Option<Front>,
     text: usize,
     /// How many letters of this text are done.
     position: usize,
@@ -133,8 +132,7 @@ impl Run {
             shown: if countdown > 0 { Shown::Countdown(countdown) } else { Shown::Choose },
             target: None,
             front: None,
-            chosen: false,
-            alt: None,
+            chosen: None,
             text: 0,
             position: 0,
             sent: 0,
@@ -173,16 +171,16 @@ impl Run {
             Some((front, since)) if front == world.front && !touched => since,
             _ => now,
         };
-        if world.alt {
-            self.alt = Some(now);
+        let by_someone = match self.front {
+            None => true,
+            Some((front, _)) if front == world.front => world.mouse_button,
+            Some(_) => world.input && !world.gone,
+        };
+        if by_someone && world.front != Front::Nothing {
+            self.chosen = Some(world.front);
         }
-        if self.front.map(|(front, _)| front) != Some(world.front) {
-            let switched = self.alt.is_some_and(|alt| now.duration_since(alt) < SWITCH);
-            self.chosen = self.front.is_none() || switched;
-        }
-        self.chosen |= world.mouse_button;
         // That ends the run, so it can't do harm, and it tells why nothing is typed.
-        let ready = self.chosen || matches!(world.front, Front::Admin(_));
+        let ready = self.chosen == Some(world.front) || matches!(world.front, Front::Admin(_));
         self.front = Some((world.front, since));
         let alone = now.duration_since(since);
         match self.phase {
@@ -191,7 +189,7 @@ impl Run {
                     self.shown = Shown::Countdown(seconds(left));
                     return Next::Wait(left.min(LOOK));
                 }
-                if ready && world.front != Front::Nothing {
+                if ready {
                     return self.take(world.front, now, alone, world);
                 }
                 self.shown = Shown::Choose;
@@ -318,7 +316,14 @@ mod tests {
     const APP: Front = Front::Window(7);
 
     fn at(front: Front) -> World {
-        World { front, target_exists: true, modifier: false, mouse_button: false, alt: false }
+        World {
+            front,
+            target_exists: true,
+            modifier: false,
+            mouse_button: false,
+            input: true,
+            gone: false,
+        }
     }
 
     fn clicked(front: Front) -> World {
@@ -479,30 +484,42 @@ mod tests {
 
     #[test]
     fn a_window_that_nobody_chose_gets_nothing() {
-        // Typework is minimized, and Windows brings another window to the front. Or one comes by itself.
+        let sudden = World { gone: true, ..at(APP) };
+        let by_itself = World { input: false, ..at(APP) };
         for countdown in [0, 2] {
-            for first in [Front::Nothing, Front::Window(8)] {
+            for comes in [sudden, by_itself] {
                 let mut test = Test::new(Settings { countdown, ..settings(&["a"]) });
-                if countdown > 0 || first == Front::Nothing {
-                    test.pass(secs(1.0), clicked(first));
-                    test.pass(secs(30.0), at(APP));
-                    assert_eq!((test.shown(), test.typed.as_str()), (Shown::Choose, ""));
-                    test.pass(secs(0.02), clicked(APP));
-                    test.pass(secs(1.0), at(APP));
-                    assert_eq!((test.run.target(), test.typed.as_str()), (Some(7), "a\n"));
-                }
+                test.pass(secs(1.0), at(Front::Nothing));
+                test.pass(secs(0.5), comes);
+                test.pass(secs(30.0), at(APP));
+                assert_eq!((test.shown(), test.typed.as_str()), (Shown::Choose, ""));
+                test.pass(secs(0.02), clicked(APP));
+                test.pass(secs(1.0), at(APP));
+                assert_eq!((test.run.target(), test.typed.as_str()), (Some(7), "a\n"));
             }
         }
     }
 
     #[test]
-    fn a_window_can_be_chosen_with_alt_and_tab() {
-        let mut test = Test::new(Settings { countdown: 0, ..settings(&["a"]) });
-        test.pass(secs(1.0), at(Front::Nothing));
-        test.pass(secs(1.0), World { modifier: true, alt: true, ..at(Front::Nothing) });
-        test.pass(secs(0.1), at(Front::Nothing));
+    fn a_window_can_be_chosen_without_a_click_in_it() {
+        // With the taskbar, Alt+Tab, the Windows key and a number, or a tap that was over already.
+        for countdown in [0, 2] {
+            let mut test = Test::new(Settings { countdown, ..settings(&["a"]) });
+            test.pass(secs(0.5), at(Front::Nothing));
+            test.pass(secs(0.1), clicked(Front::Nothing));
+            test.pass(secs(0.1), at(Front::Nothing));
+            test.pass(secs(3.0), at(APP));
+            assert_eq!(test.typed, "a\n");
+        }
+    }
+
+    #[test]
+    fn a_popup_does_not_cancel_the_choice() {
+        let mut test = Test::new(settings(&["a"]));
         test.pass(secs(1.0), at(APP));
-        assert_eq!(test.typed, "a\n");
+        test.pass(secs(0.5), World { input: false, ..at(Front::Window(8)) });
+        test.pass(secs(4.0), World { input: false, gone: true, ..at(APP) });
+        assert_eq!((test.run.target(), test.typed.as_str()), (Some(7), "a\n"));
     }
 
     #[test]

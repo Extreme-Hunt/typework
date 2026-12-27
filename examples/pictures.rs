@@ -111,6 +111,7 @@ impl eframe::App for Pictures {
 
 fn main() -> eframe::Result {
     let folder = PathBuf::from(std::env::args_os().nth(1).expect("a folder for the pictures"));
+    std::fs::create_dir_all(&folder).unwrap();
     let viewport = ViewportBuilder::default()
         .with_inner_size(ui::SIZE)
         .with_position([-6000.0, 0.0])
